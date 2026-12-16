@@ -93,7 +93,7 @@ export const LeadsPipelineView: React.FC<LeadsPipelineViewProps> = ({
   return (
     <div className="space-y-4">
       {/* Header Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 bg-white rounded-2xl border border-slate-200/80 p-4 shadow-sm">
+      <div className="tga-panel flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 p-4">
         <div>
           <h2 className="text-lg font-bold text-slate-900">
             {mode === 'kanban' ? 'Leads Pipeline (13 Stages)' : 'Leads Directory'}
@@ -141,7 +141,7 @@ export const LeadsPipelineView: React.FC<LeadsPipelineViewProps> = ({
           </div>
           <button
             onClick={() => setAddOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white px-3.5 py-1.5 text-xs font-semibold shadow-sm cursor-pointer"
+            className="tga-glass-btn-gold inline-flex items-center gap-1.5 px-4 py-1.5 text-xs cursor-pointer"
           >
             <Plus className="w-4 h-4" /> Add Lead
           </button>
@@ -222,7 +222,7 @@ export const LeadsPipelineView: React.FC<LeadsPipelineViewProps> = ({
         </div>
       ) : (
         /* LIST VIEW */
-        <div className="rounded-2xl bg-white border border-slate-200/80 shadow-sm overflow-hidden">
+        <div className="tga-panel overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead className="bg-slate-50 sticky top-0">

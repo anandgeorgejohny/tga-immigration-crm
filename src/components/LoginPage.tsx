@@ -146,7 +146,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLogin }) => {
           <button
             type="submit"
             disabled={loading}
-            className="w-full flex items-center justify-center gap-2 rounded-xl bg-[#0f2247] hover:bg-[#163063] text-white font-semibold py-2.5 px-4 text-sm shadow-lg shadow-slate-950/25 transition disabled:opacity-60 cursor-pointer"
+            className="tga-glass-btn w-full flex items-center justify-center gap-2 py-2.5 px-5 text-sm font-semibold disabled:opacity-60 cursor-pointer"
           >
             <span>{loading ? 'Signing in...' : 'Login'}</span>
             <ArrowRight className="w-4 h-4" />

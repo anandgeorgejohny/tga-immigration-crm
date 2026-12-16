@@ -663,7 +663,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
 
       {/* Quality Telemetry Gauges + Pipeline Revenue Area Chart (from screencapture-10-255-254-84-8000) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-5 rounded-2xl bg-white border border-slate-200/80 shadow-sm p-5 space-y-4">
+        <div className="tga-panel lg:col-span-5 p-5 space-y-4">
           <div className="flex items-center justify-between">
             <div>
               <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Quality Telemetry</div>
@@ -682,7 +682,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
           </div>
         </div>
 
-        <div className="lg:col-span-7 rounded-2xl bg-white border border-slate-200/80 shadow-sm p-5 flex flex-col justify-between">
+        <div className="tga-panel lg:col-span-7 p-5 flex flex-col justify-between">
           <div className="flex items-center justify-between mb-2">
             <div>
               <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Financial & Intake Trajectory</div>
@@ -806,7 +806,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
       </div>
 
       {/* Counsellor Performance & Scoring (Manager / Sales Head / Admin ONLY) */}
-      <div className="rounded-2xl bg-white border border-slate-200/80 shadow-sm p-5">
+      <div className="tga-panel p-5">
         <div className="flex items-center justify-between mb-4">
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-amber-600" />
@@ -861,7 +861,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
       </div>
 
       {/* Live Client Intake & Transactions Flow */}
-      <div className="rounded-2xl bg-white border border-slate-200/80 shadow-sm p-5">
+      <div className="tga-panel p-5">
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-sm font-bold text-slate-900">Live Client Intake & Pipeline Flow</h3>
           <button onClick={() => onNavigate('leads')} className="text-xs font-semibold text-blue-600 hover:underline">
@@ -914,7 +914,7 @@ const StatCard: React.FC<{ label: string; value: string | number; sub: string; i
       <span>{label}</span>
       {icon}
     </div>
-    <div className="text-xl font-bold text-slate-900">{value}</div>
+    <div className="text-xl font-bold text-slate-900 tabular-nums">{value}</div>
     <div className="text-[11px] text-slate-500 mt-1">{sub}</div>
   </div>
 );

@@ -200,7 +200,7 @@ export const LeadRecordModal: React.FC<LeadRecordModalProps> = ({ leadId, user, 
       aria-modal="true"
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 backdrop-blur-sm p-3 sm:p-6"
     >
-      <div className="w-full max-w-6xl max-h-[92vh] bg-[#f8fafc] rounded-2xl shadow-2xl border border-slate-200 flex flex-col overflow-hidden">
+      <div className="w-full max-w-6xl max-h-[92vh] bg-white/90 backdrop-blur-2xl rounded-[24px] shadow-2xl border border-white/80 flex flex-col overflow-hidden">
         {/* Header */}
         <div className="bg-[#0f172a] text-white px-6 py-4 flex items-center justify-between">
           <div>
@@ -395,7 +395,7 @@ export const LeadRecordModal: React.FC<LeadRecordModalProps> = ({ leadId, user, 
                   className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs"
                 />
               </div>
-              <button type="submit" className="w-full rounded-lg bg-[#0f2247] text-white text-xs font-semibold py-2 hover:bg-[#163063]">
+              <button type="submit" className="tga-glass-btn w-full text-xs font-semibold py-2 cursor-pointer">
                 Save Activity
               </button>
             </form>
@@ -506,7 +506,7 @@ export const LeadRecordModal: React.FC<LeadRecordModalProps> = ({ leadId, user, 
               <button
                 type="button"
                 onClick={handleStageChange}
-                className="w-full rounded-lg bg-blue-600 text-white text-xs font-semibold py-2 hover:bg-blue-700"
+                className="tga-glass-btn w-full text-xs font-semibold py-2 cursor-pointer"
               >
                 Update Pipeline Stage
               </button>

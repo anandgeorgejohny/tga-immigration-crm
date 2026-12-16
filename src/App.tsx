@@ -3,7 +3,7 @@ import {
   LayoutDashboard, Users, Columns3, Calculator, Briefcase, FileText,
   FileSignature, BarChart3, History, CalendarCheck, Settings, Search,
   Bell, LogOut, ChevronDown, ChevronRight, Globe, Menu, X, Calendar,
-  Megaphone, DollarSign, ShieldAlert, Link2, Send, BookOpen
+  Megaphone, DollarSign, ShieldAlert, Link2, Send, BookOpen, ChevronsLeft, ChevronsRight
 } from 'lucide-react';
 import { apiFetch, getToken, setToken, User } from './api';
 import { LoginPage } from './components/LoginPage';
@@ -36,6 +36,7 @@ export function App() {
   const [selectedLeadId, setSelectedLeadId] = useState<number | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
   // Collapsible sidebar groups
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
@@ -165,30 +166,69 @@ export function App() {
         <div onClick={() => setSidebarOpen(false)} className="fixed inset-0 z-30 bg-slate-950/50 lg:hidden" />
       )}
 
-      {/* Dark Navy Sidebar matching screencapture-10-255-254-84-8000 */}
+      {/* Liquid Glass Sidebar (Full or Mini Pill Rail matching SIDEBARSMALL.jpeg) */}
       <aside
-        className={`fixed lg:static inset-y-0 left-0 z-40 w-64 bg-[#0f172a] text-slate-300 flex flex-col shrink-0 transition-transform duration-200 ${
-          sidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
-        }`}
+        className={`fixed lg:static inset-y-0 left-0 z-40 tga-sidebar-glass text-slate-300 flex flex-col shrink-0 transition-all duration-300 ${
+          sidebarCollapsed ? 'lg:w-[76px] lg:my-3 lg:ml-3 lg:rounded-[38px] lg:h-[calc(100vh-24px)]' : 'w-64 lg:my-3 lg:ml-3 lg:rounded-[24px] lg:h-[calc(100vh-24px)]'
+        } ${sidebarOpen ? 'translate-x-0 w-64' : '-translate-x-full lg:translate-x-0'}`}
       >
-        {/* Brand */}
-        <div className="h-16 px-5 flex items-center justify-between border-b border-white/10">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-amber-400 to-amber-600 flex items-center justify-center text-slate-950 font-extrabold text-sm shadow">
-              <Globe className="w-4 h-4" />
+        {/* Brand + Collapse Toggle */}
+        <div className={`h-16 flex items-center border-b border-white/10 ${sidebarCollapsed ? 'justify-center px-2' : 'justify-between px-4'}`}>
+          {!sidebarCollapsed && (
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-full bg-gradient-to-br from-amber-300 to-amber-500 flex items-center justify-center text-slate-950 font-extrabold text-sm shadow shrink-0">
+                <Globe className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-bold text-white leading-tight truncate">The Global Axis</div>
+                <div className="text-[10px] text-amber-300 font-semibold tracking-wider uppercase truncate">TGA CRM</div>
+              </div>
             </div>
-            <div>
-              <div className="text-sm font-bold text-white leading-tight">The Global Axis</div>
-              <div className="text-[10px] text-amber-400 font-semibold tracking-wider uppercase">TGA Immigration CRM</div>
-            </div>
-          </div>
+          )}
+          <button
+            onClick={() => setSidebarCollapsed((v) => !v)}
+            title={sidebarCollapsed ? 'Expand Sidebar' : 'Collapse to Mini Rail'}
+            className="hidden lg:flex w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 border border-white/20 items-center justify-center text-slate-200 transition cursor-pointer shrink-0"
+          >
+            {sidebarCollapsed ? <ChevronsRight className="w-4 h-4" /> : <ChevronsLeft className="w-4 h-4" />}
+          </button>
           <button onClick={() => setSidebarOpen(false)} className="lg:hidden text-slate-400 hover:text-white">
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Navigation */}
-        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-4 text-xs">
+        {/* Navigation: Mini Pill Rail vs Full Sidebar */}
+        {sidebarCollapsed ? (
+          <nav className="flex-1 overflow-y-auto py-4 flex flex-col items-center gap-2.5">
+            <RailIcon active={activeTab === 'dashboard'} icon={<LayoutDashboard className="w-4 h-4" />} title="Dashboard" onClick={() => setActiveTab('dashboard')} />
+            {canViewSales && (
+              <>
+                <RailIcon active={activeTab === 'leads'} icon={<Users className="w-4 h-4" />} title="Leads" onClick={() => setActiveTab('leads')} />
+                <RailIcon active={activeTab === 'pipeline'} icon={<Columns3 className="w-4 h-4" />} title="Pipeline Kanban" onClick={() => setActiveTab('pipeline')} />
+                <RailIcon active={activeTab === 'calculator'} icon={<Calculator className="w-4 h-4" />} title="Points Calculator" onClick={() => setActiveTab('calculator')} />
+                <RailIcon active={activeTab === 'appointments'} icon={<Calendar className="w-4 h-4" />} title="Appointments" onClick={() => setActiveTab('appointments')} />
+              </>
+            )}
+            {canViewMarketing && (
+              <RailIcon active={activeTab === 'marketing-hub'} icon={<Megaphone className="w-4 h-4" />} title="Marketing Hub" onClick={() => setActiveTab('marketing-hub')} />
+            )}
+            {canViewOps && (
+              <>
+                <RailIcon active={activeTab === 'cases'} icon={<Briefcase className="w-4 h-4" />} title="Cases & TMS" onClick={() => setActiveTab('cases')} />
+                <RailIcon active={activeTab === 'documents'} icon={<FileText className="w-4 h-4" />} title="Document Vault" onClick={() => setActiveTab('documents')} />
+                <RailIcon active={activeTab === 'custody'} icon={<ShieldAlert className="w-4 h-4" />} title="Passport Custody" onClick={() => setActiveTab('custody')} />
+              </>
+            )}
+            {canViewFinance && (
+              <RailIcon active={activeTab === 'finance'} icon={<DollarSign className="w-4 h-4" />} title="Finance & VAT" onClick={() => setActiveTab('finance')} />
+            )}
+            {canViewReports && (
+              <RailIcon active={activeTab === 'reports'} icon={<BarChart3 className="w-4 h-4" />} title="Reports & Scoring" onClick={() => setActiveTab('reports')} />
+            )}
+            <RailIcon active={activeTab === 'hrms'} icon={<CalendarCheck className="w-4 h-4" />} title="HRMS" onClick={() => setActiveTab('hrms')} />
+          </nav>
+        ) : (
+          <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-4 text-xs">
           <NavItem
             active={activeTab === 'dashboard'}
             icon={<LayoutDashboard className="w-4 h-4" />}
@@ -300,26 +340,31 @@ export function App() {
             )}
           </div>
         </nav>
+        )}
 
         {/* Bottom Role Card (No personal names!) */}
-        <div className="p-3 border-t border-white/10 bg-slate-950/40">
+        <div className={`p-3 border-t border-white/10 bg-slate-950/30 ${sidebarCollapsed ? 'rounded-b-[38px] flex justify-center' : 'rounded-b-[24px]'}`}>
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-full bg-amber-500 text-slate-950 font-bold text-xs flex items-center justify-center shrink-0">
+              <div className="w-8 h-8 rounded-full bg-gradient-to-br from-amber-300 to-amber-500 text-slate-950 font-bold text-xs flex items-center justify-center shrink-0 shadow">
                 {user.avatar_code}
               </div>
-              <div className="min-w-0">
-                <div className="text-xs font-bold text-white truncate">{user.role_title}</div>
-                <div className="text-[10px] text-slate-400 truncate">{user.team} • {user.branch}</div>
-              </div>
+              {!sidebarCollapsed && (
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white truncate">{user.role_title}</div>
+                  <div className="text-[10px] text-slate-400 truncate">{user.team} • {user.branch}</div>
+                </div>
+              )}
             </div>
-            <button
-              onClick={handleLogout}
-              title="Sign Out"
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 shrink-0"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
+            {!sidebarCollapsed && (
+              <button
+                onClick={handleLogout}
+                title="Sign Out"
+                className="p-1.5 rounded-full text-slate-400 hover:text-white hover:bg-white/10 shrink-0"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
+            )}
           </div>
         </div>
       </aside>
@@ -339,13 +384,13 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-2.5">
-            {/* Global Search Trigger */}
+            {/* Global Search Trigger (Liquid Glass Pill) */}
             <button
               onClick={() => setSearchOpen(true)}
-              className="hidden sm:flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 px-3 py-1.5 text-xs text-slate-500 w-56 justify-between"
+              className="hidden sm:flex items-center gap-2 rounded-full border border-white/80 bg-white/75 backdrop-blur-md hover:bg-white px-3.5 py-1.5 text-xs text-slate-600 w-56 justify-between shadow-sm transition cursor-pointer"
             >
               <span className="flex items-center gap-1.5"><Search className="w-3.5 h-3.5" /> Search CRM...</span>
-              <kbd className="rounded bg-white border border-slate-200 px-1.5 py-0.5 text-[10px] font-mono">Ctrl+K</kbd>
+              <kbd className="rounded-full bg-slate-100/80 border border-slate-200 px-2 py-0.5 text-[10px] font-mono">Ctrl+K</kbd>
             </button>
 
             {/* Alerts Bell */}
@@ -536,6 +581,22 @@ export function App() {
     </div>
   );
 }
+
+const RailIcon: React.FC<{ active: boolean; icon: React.ReactNode; title: string; onClick: () => void }> = ({
+  active, icon, title, onClick
+}) => (
+  <button
+    onClick={onClick}
+    title={title}
+    className={`w-11 h-11 rounded-full flex items-center justify-center transition-all duration-200 cursor-pointer ${
+      active
+        ? 'bg-white text-slate-900 shadow-[0_8px_20px_rgba(255,255,255,0.35)] scale-105'
+        : 'text-slate-300 hover:bg-white/15 hover:text-white'
+    }`}
+  >
+    {icon}
+  </button>
+);
 
 const NavItem: React.FC<{ active: boolean; icon: React.ReactNode; label: string; onClick: () => void }> = ({
   active, icon, label, onClick

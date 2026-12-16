@@ -105,29 +105,29 @@ export const QuickAccessDock: React.FC<QuickAccessDockProps> = ({
 
   return (
     <div className="px-4 sm:px-6 pt-4 pb-1 flex justify-center">
-      <div className="inline-flex flex-wrap items-center gap-1 rounded-full bg-[#0f172a]/92 backdrop-blur-xl border border-white/15 shadow-lg shadow-slate-950/15 px-2.5 py-1.5 text-xs text-slate-200">
-        {/* Left Context Badge matching WhatsApp Image 2026-12-16 at 6.46.31 PM (3).jpeg */}
-        <div className="flex items-center gap-2 pr-3 pl-1.5 border-r border-white/15">
-          <span className="w-5 h-5 rounded-full bg-white/15 text-amber-300 text-[10px] font-bold flex items-center justify-center">
+      <div className="tga-liquid-nav inline-flex flex-wrap items-center gap-1 rounded-full px-3 py-1.5 text-xs text-slate-200">
+        {/* Left Context Badge matching navi.jpeg */}
+        <div className="flex items-center gap-2 pr-3 pl-1 border-r border-white/15">
+          <span className="w-5 h-5 rounded-full bg-white/15 text-amber-300 text-[10px] font-bold flex items-center justify-center border border-white/20">
             {actions.length}
           </span>
-          <span className="text-[11px] font-semibold text-slate-300">{contextLabel}</span>
+          <span className="text-[11px] font-semibold text-slate-200">{contextLabel}</span>
         </div>
 
-        {/* Quick-Access Action Pills with Icons */}
-        <div className="flex flex-wrap items-center divide-x divide-white/10">
+        {/* Liquid Transparent Action Pills */}
+        <div className="flex flex-wrap items-center gap-1 pl-1">
           {actions.map((act) => {
             const isActive = act.tab === activeTab;
             return (
               <button
                 key={act.id}
                 onClick={() => (act.onClick ? act.onClick() : act.tab && onNavigate(act.tab))}
-                className={`flex items-center gap-1.5 px-3 py-1 rounded-full transition-all duration-150 cursor-pointer ${
+                className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-full transition-all duration-150 cursor-pointer ${
                   isActive
-                    ? 'bg-gradient-to-r from-[#d4af37] to-[#f1d279] text-[#0f172a] font-bold shadow-sm'
+                    ? 'bg-white/20 text-white font-bold border border-white/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.45),0_4px_12px_rgba(0,0,0,0.2)]'
                     : act.accent
-                    ? 'text-amber-300 hover:bg-white/10 font-medium'
-                    : 'text-slate-200 hover:bg-white/10 hover:text-white font-medium'
+                    ? 'text-cyan-300 hover:bg-white/10 font-medium border border-transparent'
+                    : 'text-slate-200/90 hover:bg-white/10 hover:text-white font-medium border border-transparent'
                 }`}
               >
                 {act.icon}
