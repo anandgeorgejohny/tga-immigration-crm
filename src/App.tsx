@@ -29,7 +29,34 @@ import {
 } from './components/DepartmentModulesView';
 import { QuickAccessDock } from './components/QuickAccessDock';
 
+function useLiveDateTime() {
+  const [now, setNow] = useState(() => new Date());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(new Date()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const formattedDate = now.toLocaleDateString('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'Asia/Dubai',
+  });
+
+  const formattedTime = now.toLocaleTimeString('en-GB', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+    timeZone: 'Asia/Dubai',
+  });
+
+  return `${formattedDate} • ${formattedTime} GST`;
+}
+
 export function App() {
+  const dateTimeLabel = useLiveDateTime();
   const [user, setUser] = useState<User | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [activeTab, setActiveTab] = useState('dashboard');
@@ -160,7 +187,7 @@ export function App() {
   };
 
   return (
-    <div className="min-h-screen flex tga-app-bg text-slate-900">
+    <div className="h-screen w-screen overflow-hidden flex tga-app-bg text-slate-900">
       {/* Mobile overlay */}
       {sidebarOpen && (
         <div onClick={() => setSidebarOpen(false)} className="fixed inset-0 z-30 bg-slate-950/50 lg:hidden" />
@@ -369,21 +396,26 @@ export function App() {
         </div>
       </aside>
 
-      {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-w-0">
-        {/* Top Bar (Frosted Glass) */}
-        <header className="h-16 bg-white/75 backdrop-blur-xl border-b border-white/60 shadow-sm px-4 sm:px-6 flex items-center justify-between gap-4 sticky top-0 z-20">
-          <div className="flex items-center gap-3">
-            <button onClick={() => setSidebarOpen(true)} className="lg:hidden p-1.5 rounded-lg hover:bg-slate-100">
+      {/* Right Column: Pinned Top Bar + Smoothly Scrolling Middle Body */}
+      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+        {/* Top Bar (Frosted Glass, 3-Slot Grid) */}
+        <header className="shrink-0 bg-white/75 backdrop-blur-xl border-b border-white/60 shadow-sm px-4 sm:px-6 py-2.5 flex flex-wrap md:grid md:grid-cols-[1fr_auto_1fr] items-center justify-between gap-3 z-20">
+          <div className="flex items-center gap-2.5 justify-self-start">
+            <button onClick={() => setSidebarOpen(true)} className="lg:hidden p-1.5 rounded-full hover:bg-slate-100">
               <Menu className="w-5 h-5 text-slate-700" />
             </button>
-            <div className="hidden sm:inline-flex items-center gap-1.5 rounded-lg bg-[#0f172a] text-white px-3 py-1 text-[11px] font-bold tracking-wide">
-              TGA • THE GLOBAL AXIS
-            </div>
-            <h1 className="text-sm font-bold text-slate-800">{tabTitles[activeTab] || 'Dashboard'}</h1>
+            <h1 className="text-sm sm:text-base font-bold tracking-tight text-[#14294b]">
+              TGA CRM Dashboard
+            </h1>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="justify-self-center order-last md:order-none w-full md:w-auto flex justify-center" aria-live="polite">
+            <span className="inline-flex items-center rounded-full bg-white/90 border border-slate-200/80 shadow-sm px-4 py-1.5 text-xs font-semibold text-slate-800 tabular-nums whitespace-nowrap">
+              {dateTimeLabel}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2.5 justify-self-end">
             {/* Global Search Trigger (Liquid Glass Pill) */}
             <button
               onClick={() => setSearchOpen(true)}
@@ -397,7 +429,7 @@ export function App() {
             <div className="relative">
               <button
                 onClick={() => setAlertsOpen((v) => !v)}
-                className="relative rounded-xl border border-slate-200 bg-white hover:bg-slate-50 p-2 text-slate-600"
+                className="relative rounded-full border border-slate-200/80 bg-white/90 hover:bg-white p-2 text-slate-600 shadow-sm transition cursor-pointer"
                 aria-label="CRM Alerts"
               >
                 <Bell className="w-4 h-4" />
@@ -436,24 +468,30 @@ export function App() {
               )}
             </div>
 
-            {/* Role Badge */}
-            <div className="hidden md:flex items-center gap-2 rounded-xl bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-800">
-              <span className="w-2 h-2 rounded-full bg-emerald-500" />
-              <span>{user.role_title}</span>
-            </div>
+            {/* Profile / Sign Out Tile */}
+            <button
+              onClick={handleLogout}
+              title="Sign Out"
+              aria-label="Sign Out"
+              className="rounded-full border border-slate-200/80 bg-white/90 hover:bg-white p-2 text-slate-600 shadow-sm transition cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
           </div>
         </header>
 
-        {/* Floating Glassmorphic Quick-Access Bar per Tab */}
-        <QuickAccessDock
-          activeTab={activeTab}
-          user={user}
-          onNavigate={(t) => setActiveTab(t)}
-          onOpenSearch={() => setSearchOpen(true)}
-        />
+        {/* Floating Glassmorphic Quick-Access Bar per Tab (Pinned) */}
+        <div className="shrink-0">
+          <QuickAccessDock
+            activeTab={activeTab}
+            user={user}
+            onNavigate={(t) => setActiveTab(t)}
+            onOpenSearch={() => setSearchOpen(true)}
+          />
+        </div>
 
-        {/* Main View */}
-        <main className="flex-1 p-4 sm:p-6 overflow-y-auto">
+        {/* Independent Smooth-Scrolling Middle Body */}
+        <main className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden scroll-smooth p-4 sm:p-6">
           {activeTab === 'dashboard' && (
             <DashboardView
               user={user}

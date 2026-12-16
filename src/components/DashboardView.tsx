@@ -14,28 +14,6 @@ interface DashboardViewProps {
 export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, onSelectLead }) => {
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
-  const [gstTime, setGstTime] = useState('');
-
-  useEffect(() => {
-    const updateClock = () => {
-      const now = new Date();
-      setGstTime(
-        now.toLocaleString('en-GB', {
-          timeZone: 'Asia/Dubai',
-          day: '2-digit',
-          month: 'short',
-          year: 'numeric',
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit',
-          hour12: false,
-        })
-      );
-    };
-    updateClock();
-    const t = setInterval(updateClock, 1000);
-    return () => clearInterval(t);
-  }, []);
 
   useEffect(() => {
     setLoading(true);
@@ -62,25 +40,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
     const r = data.myResults;
     return (
       <div className="space-y-6">
-        {/* Hero Banner */}
-        <div className="rounded-2xl bg-gradient-to-r from-[#0f172a] via-[#172554] to-[#1e293b] p-6 text-white shadow-lg flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-          <div>
-            <div className="inline-flex items-center gap-2 rounded-full bg-amber-400/15 border border-amber-400/30 px-3 py-1 text-[11px] font-semibold text-amber-300 mb-2">
-              THE GLOBAL AXIS • {user.team.toUpperCase()} • {user.branch.toUpperCase()}
-            </div>
-            <h2 className="text-2xl font-bold tracking-tight">
-              {user.role_title} <span className="text-amber-400">Personal Desk</span>
-            </h2>
-            <p className="text-xs text-slate-300 mt-1">
-              Your assigned leads, daily follow-ups, personal pipeline, and conversion summary.
-            </p>
-          </div>
-          <div className="rounded-xl bg-white/10 border border-white/15 px-4 py-2.5 text-right shrink-0">
-            <div className="text-[10px] uppercase tracking-wider text-slate-300">Local Time (GST)</div>
-            <div className="text-sm font-mono font-semibold text-white">{gstTime}</div>
-          </div>
-        </div>
-
         {/* My Results KPI Strip */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
           <StatCard label="My Assigned Leads" value={r.totalAssigned} sub={`${data.notYetContactedCount} not contacted`} icon={<Users className="w-4 h-4 text-blue-600" />} />
@@ -207,7 +166,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
     const k = data.kpis;
     return (
       <div className="space-y-6">
-        <RoleHero title="Front Desk / Reception" subtitle="Walk-in intake, incoming calls, counsellor appointments & callbacks." gstTime={gstTime} />
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
           <StatCard label="Today's Appointments" value={k.todaysAppointments} sub="Scheduled today" icon={<Clock className="w-4 h-4 text-blue-600" />} />
           <StatCard label="New Leads Added" value={k.newLeadsAdded} sub="Registered today" icon={<Users className="w-4 h-4 text-emerald-600" />} />
@@ -253,7 +211,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
     const k = data.kpis;
     return (
       <div className="space-y-6">
-        <RoleHero title="Telecaller / Lead Gen Desk" subtitle="Cold outreach, initial lead qualification & appointment booking." gstTime={gstTime} />
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
           <StatCard label="Calls Made Today" value={k.callsMadeToday} sub="Outbound log" icon={<PhoneCall className="w-4 h-4 text-blue-600" />} />
           <StatCard label="Connected Calls" value={k.connectedCalls} sub="Successful reach" icon={<CheckCircle2 className="w-4 h-4 text-emerald-600" />} />
@@ -284,7 +241,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
     const k = data.kpis;
     return (
       <div className="space-y-6">
-        <RoleHero title="Senior Counsellor / Immigration Consultant" subtitle="Consultations, pathway advisory, CRS eligibility & client conversion." gstTime={gstTime} />
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
           <StatCard label="Today's Consultations" value={k.todaysConsultations} sub="Scheduled" icon={<Clock className="w-4 h-4 text-blue-600" />} />
           <StatCard label="Hot Leads" value={k.hotLeads} sub="High intent" icon={<TrendingUp className="w-4 h-4 text-rose-600" />} />
@@ -315,7 +271,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
     const k = data.kpis;
     return (
       <div className="space-y-6">
-        <RoleHero title="Documentation Officer" subtitle="Document collection, verification checklists & passport/IELTS expiry alerts." gstTime={gstTime} />
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
           <StatCard label="Pending Documents" value={k.pendingDocuments} sub="Awaiting verification" icon={<Clock className="w-4 h-4 text-amber-600" />} />
           <StatCard label="Verified Documents" value={k.verifiedDocuments} sub="Cleared for filing" icon={<CheckCircle2 className="w-4 h-4 text-emerald-600" />} />
@@ -345,7 +300,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
     const k = data.kpis;
     return (
       <div className="space-y-6">
-        <RoleHero title="Case Processing Officer" subtitle="Application preparation, portal lodgement & visa decision tracking." gstTime={gstTime} />
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
           <StatCard label="Cases in Progress" value={k.casesInProgress} sub="Active preparation" icon={<Briefcase className="w-4 h-4 text-blue-600" />} />
           <StatCard label="Submitted Cases" value={k.submittedCases} sub="Lodged with authority" icon={<Clock className="w-4 h-4 text-indigo-600" />} />
@@ -375,7 +329,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
     const k = data.kpis;
     return (
       <div className="space-y-6">
-        <RoleHero title="Compliance Officer" subtitle="Legal compliance, ICCRC/MARA licenses, fraud alerts & case file audits." gstTime={gstTime} />
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
           <StatCard label="Compliance Alerts" value={k.complianceAlerts} sub="Requires review" icon={<AlertTriangle className="w-4 h-4 text-amber-600" />} />
           <StatCard label="Cases Flagged" value={k.casesFlagged} sub="Fraud / verification hold" icon={<ShieldCheck className="w-4 h-4 text-rose-600" />} />
@@ -405,7 +358,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
     const k = data.kpis;
     return (
       <div className="space-y-6">
-        <RoleHero title="Finance & Accounts" subtitle="Retainer payments, instalment tracking, 5% UAE VAT invoices & refunds." gstTime={gstTime} />
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
           <StatCard label="Payments Received" value={`AED ${Number(k.paymentsReceived).toLocaleString()}`} sub="Cleared funds" icon={<DollarSign className="w-4 h-4 text-emerald-600" />} />
           <StatCard label="Pending Instalments" value={`AED ${Number(k.pendingInstalments).toLocaleString()}`} sub="Scheduled" icon={<Clock className="w-4 h-4 text-amber-600" />} />
@@ -435,7 +387,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
     const k = data.kpis;
     return (
       <div className="space-y-6">
-        <RoleHero title="Human Resources (HR)" subtitle="Attendance, leave approvals, recruitment pipeline, training & compliance." gstTime={gstTime} />
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
           <StatCard label="Total Roles Active" value={k.totalEmployees} sub="Org chart seats" icon={<Users className="w-4 h-4 text-blue-600" />} />
           <StatCard label="Present Today" value={k.presentToday} sub="Clocked in (GST)" icon={<CheckCircle2 className="w-4 h-4 text-emerald-600" />} />
@@ -466,7 +417,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
     const k = data.kpis;
     return (
       <div className="space-y-6">
-        <RoleHero title="Marketing & Growth Command Center" subtitle="Campaign ROI, CPL tracking, social/search ads & UTM attribution." gstTime={gstTime} />
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
           <StatCard label="Active Campaigns" value={k.activeCampaigns} sub="Live channels" icon={<TrendingUp className="w-4 h-4 text-blue-600" />} />
           <StatCard label="Total Inquiries" value={k.totalInquiries} sub="Campaign volume" icon={<Users className="w-4 h-4 text-emerald-600" />} />
@@ -497,24 +447,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
     const k = data.kpis;
     return (
       <div className="space-y-6">
-        <div className="rounded-2xl bg-gradient-to-r from-[#0f172a] via-[#172554] to-[#1e293b] p-6 text-white shadow-lg flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-          <div>
-            <div className="inline-flex items-center gap-2 rounded-full bg-emerald-400/15 border border-emerald-400/30 px-3 py-1 text-[11px] font-semibold text-emerald-300 mb-2">
-              TGA MIGRATION OPERATIONS • DUBAI HQ
-            </div>
-            <h2 className="text-2xl font-bold tracking-tight">
-              Operations Manager <span className="text-amber-400">Case & TMS Console</span>
-            </h2>
-            <p className="text-xs text-slate-300 mt-1">
-              Multi-country visa processing, mandatory document checklists, agreements, and sales handovers.
-            </p>
-          </div>
-          <div className="rounded-xl bg-white/10 border border-white/15 px-4 py-2.5 text-right shrink-0">
-            <div className="text-[10px] uppercase tracking-wider text-slate-300">Local Time (GST)</div>
-            <div className="text-sm font-mono font-semibold text-white">{gstTime}</div>
-          </div>
-        </div>
-
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
           <StatCard label="Active Cases" value={k.activeCases} sub="In processing" icon={<Briefcase className="w-4 h-4 text-blue-600" />} />
           <StatCard label="Lodged" value={k.lodgedCases} sub="With authorities" icon={<Clock className="w-4 h-4 text-indigo-600" />} />
@@ -583,35 +515,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
 
   return (
     <div className="space-y-6">
-      {/* Luxury Executive Hero Banner matching TGA_Go Abroad Executive Dashboard.png */}
-      <div className="relative overflow-hidden rounded-2xl bg-gradient-to-r from-[#091224] via-[#11244a] to-[#1a3365] p-6 sm:p-7 text-white shadow-xl flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-        <svg className="pointer-events-none absolute right-0 top-0 h-full w-2/3 opacity-25" viewBox="0 0 600 180" fill="none">
-          <path d="M40 150 Q 260 15 520 65" stroke="url(#goldArc)" strokeWidth="2" strokeDasharray="5 5" />
-          <circle cx="520" cy="65" r="4" fill="#fbbf24" />
-          <defs>
-            <linearGradient id="goldArc" x1="40" y1="150" x2="520" y2="65" gradientUnits="userSpaceOnUse">
-              <stop stopColor="#fbbf24" stopOpacity="0.1" />
-              <stop offset="1" stopColor="#fbbf24" stopOpacity="0.9" />
-            </linearGradient>
-          </defs>
-        </svg>
-        <div className="relative z-10">
-          <div className="inline-flex items-center gap-2 rounded-full bg-amber-400/15 border border-amber-400/35 px-3 py-1 text-[11px] font-semibold text-amber-300 mb-2.5">
-            THE GLOBAL AXIS • DUBAI HQ • OPERATING STATUS: ACTIVE
-          </div>
-          <h2 className="text-2xl sm:text-3xl font-bold tracking-tight">
-            The Global Axis <span className="text-amber-400">Executive Dashboard</span>
-          </h2>
-          <p className="text-xs text-slate-300 mt-1.5">
-            Your complete operational overview at a glance • Live telemetry across Sales, Operations, Finance, Workforce & Marketing ({user.role_title}).
-          </p>
-        </div>
-        <div className="relative z-10 rounded-xl bg-white/10 backdrop-blur-md border border-white/20 px-4 py-2.5 text-right shrink-0">
-          <div className="text-[10px] uppercase tracking-wider text-amber-200/80">Local Time (GST)</div>
-          <div className="text-sm font-mono font-semibold text-white">{gstTime}</div>
-        </div>
-      </div>
-
       {/* 5-Channel Telemetry Strip with SVG Sparklines */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         <ChannelCard
@@ -982,24 +885,6 @@ const MetricBar: React.FC<{ label: string; score: string; pct: number; color: st
     </div>
     <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden">
       <div className={`h-full rounded-full bg-gradient-to-r ${color}`} style={{ width: `${pct}%` }} />
-    </div>
-  </div>
-);
-
-const RoleHero: React.FC<{ title: string; subtitle: string; gstTime: string }> = ({ title, subtitle, gstTime }) => (
-  <div className="rounded-2xl bg-gradient-to-r from-[#0f172a] via-[#172554] to-[#1e293b] p-6 text-white shadow-lg flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-    <div>
-      <div className="inline-flex items-center gap-2 rounded-full bg-amber-400/15 border border-amber-400/30 px-3 py-1 text-[11px] font-semibold text-amber-300 mb-2">
-        THE GLOBAL AXIS • DUBAI HQ • ACTIVE
-      </div>
-      <h2 className="text-2xl font-bold tracking-tight">
-        {title} <span className="text-amber-400">Portal</span>
-      </h2>
-      <p className="text-xs text-slate-300 mt-1">{subtitle}</p>
-    </div>
-    <div className="rounded-xl bg-white/10 border border-white/15 px-4 py-2.5 text-right shrink-0">
-      <div className="text-[10px] uppercase tracking-wider text-slate-300">Local Time (GST)</div>
-      <div className="text-sm font-mono font-semibold text-white">{gstTime}</div>
     </div>
   </div>
 );
