@@ -3,7 +3,7 @@ import {
   LayoutDashboard, Users, Columns3, Calculator, Briefcase, FileText,
   FileSignature, BarChart3, History, CalendarCheck, Settings, Search,
   Bell, LogOut, ChevronDown, ChevronRight, Globe, Menu, X, Calendar,
-  Megaphone, DollarSign, ShieldAlert, Link2, Send, BookOpen, ChevronsLeft, ChevronsRight
+  Megaphone, DollarSign, ShieldAlert, Link2, Send, BookOpen, ChevronsLeft, ChevronsRight, Sun, Moon
 } from 'lucide-react';
 import { apiFetch, getToken, setToken, User } from './api';
 import { LoginPage } from './components/LoginPage';
@@ -28,6 +28,8 @@ import {
   EscalationDeskView,
 } from './components/DepartmentModulesView';
 import { QuickAccessDock } from './components/QuickAccessDock';
+import { AttendanceDockTile } from './components/AttendanceDockTile';
+import { useAttendanceAndPresence } from './hooks/useAttendanceAndPresence';
 
 function useLiveDateTime() {
   const [now, setNow] = useState(() => new Date());
@@ -57,6 +59,14 @@ function useLiveDateTime() {
 
 export function App() {
   const dateTimeLabel = useLiveDateTime();
+  const attendance = useAttendanceAndPresence();
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => (localStorage.getItem('tga-theme') as 'light' | 'dark') || 'light');
+  const [profileOpen, setProfileOpen] = useState(false);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('tga-theme', theme);
+  }, [theme]);
   const [user, setUser] = useState<User | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [activeTab, setActiveTab] = useState('dashboard');
@@ -399,7 +409,7 @@ export function App() {
       {/* Right Column: Pinned Top Bar + Smoothly Scrolling Middle Body */}
       <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
         {/* Top Bar (Frosted Glass, 3-Slot Grid) */}
-        <header className="shrink-0 bg-white/75 backdrop-blur-xl border-b border-white/60 shadow-sm px-4 sm:px-6 py-2.5 flex flex-wrap md:grid md:grid-cols-[1fr_auto_1fr] items-center justify-between gap-3 z-20">
+        <header className="tga-topbar-unified shrink-0 bg-white/75 backdrop-blur-xl border-b border-white/60 shadow-sm px-4 sm:px-6 py-2.5 flex flex-wrap md:grid md:grid-cols-[1fr_auto_1fr] items-center justify-between gap-3 z-20">
           <div className="flex items-center gap-2.5 justify-self-start">
             <button onClick={() => setSidebarOpen(true)} className="lg:hidden p-1.5 rounded-full hover:bg-slate-100">
               <Menu className="w-5 h-5 text-slate-700" />
@@ -468,25 +478,81 @@ export function App() {
               )}
             </div>
 
-            {/* Profile / Sign Out Tile */}
+            {/* Light / Dark Mode Switch */}
             <button
-              onClick={handleLogout}
-              title="Sign Out"
-              aria-label="Sign Out"
-              className="rounded-full border border-slate-200/80 bg-white/90 hover:bg-white p-2 text-slate-600 shadow-sm transition cursor-pointer"
+              type="button"
+              onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+              title="Toggle Light / Dark Mode"
+              aria-label="Toggle Light and Dark Mode"
+              className="rounded-full border border-slate-200/80 bg-white/90 hover:bg-white p-2 text-slate-700 shadow-sm transition cursor-pointer"
             >
-              <LogOut className="w-4 h-4" />
+              {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4 text-amber-500" />}
             </button>
+
+            {/* Profile Avatar Dropdown */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setProfileOpen((v) => !v)}
+                className="flex items-center gap-1.5 rounded-full border border-slate-200/80 bg-white/90 hover:bg-white pl-1 pr-2.5 py-1 text-xs font-bold text-slate-800 shadow-sm transition cursor-pointer"
+              >
+                <span className="w-6 h-6 rounded-full bg-amber-400 text-slate-950 flex items-center justify-center text-[10px] font-extrabold">
+                  {user.avatar_code}
+                </span>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+              </button>
+
+              {profileOpen && (
+                <div className="absolute right-0 mt-2 w-60 rounded-2xl bg-white border border-slate-200 shadow-xl p-2 z-40 text-xs">
+                  <div className="px-3 py-2 border-b border-slate-100 mb-1">
+                    <div className="font-bold text-slate-900">{user.role_title}</div>
+                    <div className="text-[11px] text-slate-500">{user.team} • {user.branch}</div>
+                    <div className="text-[10px] font-mono text-amber-700 mt-0.5">{dateTimeLabel}</div>
+                  </div>
+                  <button
+                    onClick={() => { setActiveTab('hrms'); setProfileOpen(false); }}
+                    className="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-50 font-medium text-slate-700"
+                  >
+                    Attendance &amp; Shift ({attendance.currentShiftState})
+                  </button>
+                  {canViewSettings && (
+                    <button
+                      onClick={() => { setActiveTab('settings'); setProfileOpen(false); }}
+                      className="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-50 font-medium text-slate-700"
+                    >
+                      CRM Settings
+                    </button>
+                  )}
+                  <div className="my-1 border-t border-slate-100" />
+                  <button
+                    onClick={handleLogout}
+                    className="w-full text-left px-3 py-2 rounded-xl hover:bg-rose-50 font-semibold text-rose-600 flex items-center justify-between"
+                  >
+                    <span>Sign Out</span>
+                    <LogOut className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </header>
 
-        {/* Floating Glassmorphic Quick-Access Bar per Tab (Pinned) */}
-        <div className="shrink-0">
-          <QuickAccessDock
-            activeTab={activeTab}
-            user={user}
-            onNavigate={(t) => setActiveTab(t)}
-            onOpenSearch={() => setSearchOpen(true)}
+        {/* Pinned Command Dock + Compact Attendance & 15m Idle Strip */}
+        <div className="shrink-0 px-4 sm:px-6 pt-3 pb-1 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex-1 flex justify-start min-w-0">
+            <QuickAccessDock
+              activeTab={activeTab}
+              user={user}
+              onNavigate={(t) => setActiveTab(t)}
+              onOpenSearch={() => setSearchOpen(true)}
+            />
+          </div>
+          <AttendanceDockTile
+            presence={attendance.presence}
+            currentShiftState={attendance.currentShiftState}
+            lastActiveAt={attendance.lastActiveAt}
+            onAction={attendance.recordAttendance}
+            onResumePresence={attendance.markActivity}
           />
         </div>
 

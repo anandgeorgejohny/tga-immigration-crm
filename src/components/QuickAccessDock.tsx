@@ -104,8 +104,7 @@ export const QuickAccessDock: React.FC<QuickAccessDockProps> = ({
   }
 
   return (
-    <div className="px-4 sm:px-6 pt-4 pb-1 flex justify-center">
-      <div className="tga-liquid-nav inline-flex flex-wrap items-center gap-1 rounded-full px-3 py-1.5 text-xs text-slate-200">
+    <div className="tga-liquid-nav inline-flex flex-wrap items-center gap-1 rounded-full px-3 py-1.5 text-xs text-slate-200">
         {/* Left Context Badge matching navi.jpeg */}
         <div className="flex items-center gap-2 pr-3 pl-1 border-r border-white/15">
           <span className="w-5 h-5 rounded-full bg-white/15 text-amber-300 text-[10px] font-bold flex items-center justify-center border border-white/20">
@@ -137,6 +136,5 @@ export const QuickAccessDock: React.FC<QuickAccessDockProps> = ({
           })}
         </div>
       </div>
-    </div>
   );
 };

@@ -4,6 +4,8 @@ import {
   ArrowUpRight, PhoneCall, MessageSquare, FileText, TrendingUp, ShieldCheck
 } from 'lucide-react';
 import { apiFetch, User } from '../api';
+import { Tile3D } from './Tile3D';
+import { Pipeline3DStage } from './Pipeline3DStage';
 
 interface DashboardViewProps {
   user: User;
@@ -515,109 +517,180 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
 
   return (
     <div className="space-y-6">
-      {/* 5-Channel Telemetry Strip with SVG Sparklines */}
+      {/* 5-Channel Telemetry Strip with 3D Interactive Tilt & Annotations */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-        <ChannelCard
-          channel="CHANNEL 1 • SALES"
-          value={k.totalLeads}
-          unit="Total Leads"
-          footerLeft={`Today: ${k.leadsToday}`}
-          footerRight={`Not contacted: ${k.notContacted}`}
-          sparkColor="#3b82f6"
-          onClick={() => onNavigate('leads')}
-        />
-        <ChannelCard
-          channel="CHANNEL 2 • OPS"
-          value={k.activeCases}
-          unit="Active Cases"
-          footerLeft={`Lodged: ${k.lodgedCases}`}
-          footerRight={`Granted: ${k.grantedCases}`}
-          sparkColor="#6366f1"
-          onClick={() => onNavigate('cases')}
-        />
-        <ChannelCard
-          channel="CHANNEL 3 • FINANCE"
-          value={`AED ${Number(k.revenueCollected).toLocaleString()}`}
-          unit="Collected"
-          footerLeft={`Receivables: AED ${Number(k.pendingReceivables).toLocaleString()}`}
-          footerRight={`Win Rate: ${k.winRate}%`}
-          sparkColor="#10b981"
-          onClick={() => onNavigate('finance')}
-        />
-        <ChannelCard
-          channel="CHANNEL 4 • WORKFORCE"
-          value={`${k.staffOnDuty} / 16`}
-          unit="On Duty"
-          footerLeft={`Pending Leaves: ${k.pendingLeaves}`}
-          footerRight="Dubai & Abu Dhabi"
-          sparkColor="#f59e0b"
-          onClick={() => onNavigate('hrms')}
-        />
-        <ChannelCard
-          channel="CHANNEL 5 • GOVERNANCE"
-          value={k.discountApprovalsPending}
-          unit="Approvals Needed"
-          footerLeft={`Overdue F/U: ${k.overdueFollowUps}`}
-          footerRight={`Unassigned: ${k.unassignedLeads}`}
-          sparkColor="#ec4899"
-          onClick={() => onNavigate('reports')}
-        />
+        <Tile3D
+          annotation={{
+            title: 'Sales Ingestion & SLA',
+            badge: `${k.leadsToday} today`,
+            detail: `${k.totalLeads} total leads • ${k.notContacted} awaiting first contact (30m SLA target).`,
+          }}
+          onSelect={() => onNavigate('leads')}
+        >
+          <ChannelCard
+            channel="CHANNEL 1 • SALES"
+            value={k.totalLeads}
+            unit="Total Leads"
+            footerLeft={`Today: ${k.leadsToday}`}
+            footerRight={`Not contacted: ${k.notContacted}`}
+            sparkColor="#3b82f6"
+          />
+        </Tile3D>
+        <Tile3D
+          annotation={{
+            title: 'Operations Caseload',
+            badge: `${k.activeCases} active`,
+            detail: `${k.lodgedCases} lodged with authorities • ${k.grantedCases} visas granted.`,
+          }}
+          onSelect={() => onNavigate('cases')}
+        >
+          <ChannelCard
+            channel="CHANNEL 2 • OPS"
+            value={k.activeCases}
+            unit="Active Cases"
+            footerLeft={`Lodged: ${k.lodgedCases}`}
+            footerRight={`Granted: ${k.grantedCases}`}
+            sparkColor="#6366f1"
+          />
+        </Tile3D>
+        <Tile3D
+          annotation={{
+            title: 'Finance & Retainer Ledger',
+            badge: `${k.winRate}% Win`,
+            detail: `AED ${Number(k.revenueCollected).toLocaleString()} collected • AED ${Number(k.pendingReceivables).toLocaleString()} pending receivables.`,
+          }}
+          onSelect={() => onNavigate('finance')}
+        >
+          <ChannelCard
+            channel="CHANNEL 3 • FINANCE"
+            value={`AED ${Number(k.revenueCollected).toLocaleString()}`}
+            unit="Collected"
+            footerLeft={`Receivables: AED ${Number(k.pendingReceivables).toLocaleString()}`}
+            footerRight={`Win Rate: ${k.winRate}%`}
+            sparkColor="#10b981"
+          />
+        </Tile3D>
+        <Tile3D
+          annotation={{
+            title: 'Workforce Attendance',
+            badge: `${k.staffOnDuty} On Duty`,
+            detail: `${k.pendingLeaves} pending leave requests across Dubai HQ & Abu Dhabi desks.`,
+          }}
+          onSelect={() => onNavigate('hrms')}
+        >
+          <ChannelCard
+            channel="CHANNEL 4 • WORKFORCE"
+            value={`${k.staffOnDuty} / 16`}
+            unit="On Duty"
+            footerLeft={`Pending Leaves: ${k.pendingLeaves}`}
+            footerRight="Dubai & Abu Dhabi"
+            sparkColor="#f59e0b"
+          />
+        </Tile3D>
+        <Tile3D
+          annotation={{
+            title: 'Governance & Approvals',
+            badge: `${k.discountApprovalsPending} pending`,
+            detail: `${k.overdueFollowUps} overdue follow-ups • ${k.unassignedLeads} unassigned leads.`,
+          }}
+          onSelect={() => onNavigate('reports')}
+        >
+          <ChannelCard
+            channel="CHANNEL 5 • GOVERNANCE"
+            value={k.discountApprovalsPending}
+            unit="Approvals Needed"
+            footerLeft={`Overdue F/U: ${k.overdueFollowUps}`}
+            footerRight={`Unassigned: ${k.unassignedLeads}`}
+            sparkColor="#ec4899"
+          />
+        </Tile3D>
       </div>
 
-      {/* Quality Telemetry Gauges + Pipeline Revenue Area Chart (from screencapture-10-255-254-84-8000) */}
+      {/* Quality Telemetry Gauges (3D Tilt) + Three.js 3D Trajectory Stage */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="tga-panel lg:col-span-5 p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Quality Telemetry</div>
-              <h3 className="text-sm font-bold text-slate-900">Operational Gauges & Metrics</h3>
+        <Tile3D
+          className="lg:col-span-5"
+          maxTilt={5}
+          annotation={{
+            title: 'Quality & Compliance Telemetry',
+            badge: 'Audit: Passed',
+            detail: 'Document Readiness 8/10, Authority Clearance 7/10, AML & PDPL Screening 9/10.',
+          }}
+        >
+          <div className="p-5 space-y-4">
+            <div className="flex items-center justify-between pr-8">
+              <div>
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Quality Telemetry</div>
+                <h3 className="text-sm font-bold text-slate-900">Operational Gauges & Metrics</h3>
+              </div>
+              <span className="rounded-full bg-emerald-100 text-emerald-700 px-2.5 py-0.5 text-[10px] font-bold">Audit: Passed</span>
             </div>
-            <span className="rounded-full bg-emerald-100 text-emerald-700 px-2.5 py-0.5 text-[10px] font-bold">Audit: Passed</span>
+            <div className="grid grid-cols-2 gap-4 py-1">
+              <SemiGauge label="Sales Conversion" score="8/10" status="Optimal" pct={80} color="#d97706" />
+              <SemiGauge label="Approval Quality" score="10/10" status="Good" pct={96} color="#10b981" />
+            </div>
+            <div className="space-y-2.5 pt-1 text-xs">
+              <MetricBar label="Document Readiness & Vault" score="8/10" pct={82} color="from-amber-400 to-emerald-500" />
+              <MetricBar label="Authority Clearance & SLA" score="7/10" pct={74} color="from-amber-400 to-blue-500" />
+              <MetricBar label="Compliance & AML Screening" score="9/10" pct={92} color="from-emerald-400 to-emerald-600" />
+            </div>
           </div>
-          <div className="grid grid-cols-2 gap-4 py-1">
-            <SemiGauge label="Sales Conversion" score="8/10" status="Optimal" pct={80} color="#d97706" />
-            <SemiGauge label="Approval Quality" score="10/10" status="Good" pct={96} color="#10b981" />
-          </div>
-          <div className="space-y-2.5 pt-1 text-xs">
-            <MetricBar label="Document Readiness & Vault" score="8/10" pct={82} color="from-amber-400 to-emerald-500" />
-            <MetricBar label="Authority Clearance & SLA" score="7/10" pct={74} color="from-amber-400 to-blue-500" />
-            <MetricBar label="Compliance & AML Screening" score="9/10" pct={92} color="from-emerald-400 to-emerald-600" />
-          </div>
-        </div>
+        </Tile3D>
 
         <div className="tga-panel lg:col-span-7 p-5 flex flex-col justify-between">
-          <div className="flex items-center justify-between mb-2">
+          <div className="flex items-center justify-between mb-3">
             <div>
-              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Financial & Intake Trajectory</div>
-              <h3 className="text-sm font-bold text-slate-900">Pipeline Revenue & Retainer Inflow</h3>
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Interactive 3D Trajectory • Drag to Orbit</div>
+              <h3 className="text-sm font-bold text-slate-900">Pipeline Revenue &amp; Caseload 3D Stage</h3>
             </div>
-            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px] font-semibold">
-              <span className="rounded bg-[#0f172a] text-white px-2.5 py-0.5">Month</span>
-              <span className="px-2.5 py-0.5 text-slate-500">Quarter</span>
-              <span className="px-2.5 py-0.5 text-slate-500">Year</span>
-            </div>
+            <span className="rounded-full bg-[#0f172a] text-amber-300 px-3 py-1 text-[10px] font-bold">
+              {k.activeCases} Active Cases • AED {Number(k.revenueCollected).toLocaleString()}
+            </span>
           </div>
-          <div className="relative h-48 w-full">
-            <svg viewBox="0 0 500 160" className="w-full h-full overflow-visible">
-              <defs>
-                <linearGradient id="revFill" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#d4af37" stopOpacity="0.35" />
-                  <stop offset="100%" stopColor="#d4af37" stopOpacity="0.02" />
-                </linearGradient>
-              </defs>
-              <path d="M 10 130 C 90 120, 140 85, 220 95 C 290 105, 330 40, 385 42 C 425 44, 460 95, 490 115 L 490 150 L 10 150 Z" fill="url(#revFill)" />
-              <path d="M 10 130 C 90 120, 140 85, 220 95 C 290 105, 330 40, 385 42 C 425 44, 460 95, 490 115" fill="none" stroke="#0f172a" strokeWidth="2.5" />
-              <circle cx="385" cy="42" r="5" fill="#d97706" stroke="#fff" strokeWidth="2" />
-              <line x1="385" y1="47" x2="385" y2="150" stroke="#94a3b8" strokeDasharray="3 3" />
-            </svg>
-            <div className="absolute top-1 right-12 rounded-lg bg-[#0f172a] text-white px-3 py-1.5 text-[10px] shadow-lg">
-              <div className="text-amber-300 font-bold uppercase">Active Peak Caseload</div>
-              <div className="font-semibold">{k.activeCases} Active Cases • AED {Number(k.revenueCollected).toLocaleString()} collected</div>
-            </div>
-          </div>
-          <div className="flex justify-between text-[10px] font-medium text-slate-400 px-2">
-            <span>W1</span><span>W2</span><span>W3</span><span className="font-bold text-slate-700">W4 (Current)</span><span>Projection</span>
-          </div>
+          <Pipeline3DStage
+            nodes={[
+              {
+                id: 'w1',
+                label: 'W1',
+                valueText: 'Baseline Intake',
+                heightScore: 0.34,
+                annotation: 'Initial weekly lead & consultation baseline across Dubai & Abu Dhabi desks.',
+                accentHex: 0x263f68,
+              },
+              {
+                id: 'w2',
+                label: 'W2',
+                valueText: 'TGA-CS-2002 • Canada PR',
+                heightScore: 0.48,
+                annotation: 'Maya Al Marri — Canada Express Entry (WES ECA submitted, 68% complete).',
+                accentHex: 0x263f68,
+              },
+              {
+                id: 'w3',
+                label: 'W3',
+                valueText: 'TGA-CS-2003 • Australia',
+                heightScore: 0.62,
+                annotation: 'Omar Al Nuaimi — Australia Student Visa (CoE received, lodged, 88% complete).',
+                accentHex: 0x263f68,
+              },
+              {
+                id: 'w4',
+                label: 'W4 (Current)',
+                valueText: `AED ${Number(k.revenueCollected).toLocaleString()} Collected`,
+                heightScore: 0.94,
+                annotation: `Active Peak Caseload: ${k.activeCases} Active Cases • TGA-CS-2001 UAE Golden Visa • Receivables AED ${Number(k.pendingReceivables).toLocaleString()}.`,
+                accentHex: 0xd5ad65,
+              },
+              {
+                id: 'proj',
+                label: 'Projection',
+                valueText: 'Target Trajectory',
+                heightScore: 0.78,
+                annotation: 'Projected next-period retainer inflow across Dubai HQ & Abu Dhabi desks.',
+                accentHex: 0x14294b,
+              },
+            ]}
+          />
         </div>
       </div>
 
@@ -829,18 +902,14 @@ const ChannelCard: React.FC<{
   footerLeft: string;
   footerRight: string;
   sparkColor?: string;
-  onClick: () => void;
-}> = ({ channel, value, unit, footerLeft, footerRight, sparkColor = '#3b82f6', onClick }) => (
-  <button
-    onClick={onClick}
-    className="tga-panel relative overflow-hidden text-left rounded-2xl hover:border-amber-400/70 hover:-translate-y-0.5 hover:shadow-md transition-all duration-200 p-4 cursor-pointer"
-  >
-    <div className="flex items-center justify-between text-[10px] font-bold tracking-wider text-slate-500 uppercase">
+}> = ({ channel, value, unit, footerLeft, footerRight, sparkColor = '#3b82f6' }) => (
+  <div className="p-4">
+    <div className="flex items-center justify-between text-[10px] font-bold tracking-wider text-slate-500 uppercase pr-7">
       <span>{channel}</span>
       <ArrowUpRight className="w-3.5 h-3.5 text-slate-400" />
     </div>
     <div className="mt-2 flex items-baseline gap-2">
-      <span className="text-xl font-bold text-slate-900">{value}</span>
+      <span className="text-xl font-bold text-slate-900 tabular-nums">{value}</span>
       <span className="text-xs text-slate-500">{unit}</span>
     </div>
     <svg viewBox="0 0 120 22" className="w-full h-5 mt-1 opacity-75">
@@ -850,7 +919,7 @@ const ChannelCard: React.FC<{
       <span>{footerLeft}</span>
       <span className="font-medium text-slate-700">{footerRight}</span>
     </div>
-  </button>
+  </div>
 );
 
 const SemiGauge: React.FC<{ label: string; score: string; status: string; pct: number; color: string }> = ({

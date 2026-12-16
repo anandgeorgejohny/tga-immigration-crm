@@ -202,3 +202,278 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.55);
 }
+
+/* Dark Mode Overrides */
+[data-theme="dark"] .tga-app-bg {
+  background:
+    radial-gradient(circle at 12% 14%, rgba(56, 189, 248, 0.14), transparent 36%),
+    radial-gradient(circle at 86% 12%, rgba(168, 85, 247, 0.14), transparent 38%),
+    #0b1120;
+  color: #f8fafc;
+}
+
+[data-theme="dark"] .tga-topbar-unified {
+  background: rgba(15, 23, 42, 0.88);
+  border-color: rgba(255, 255, 255, 0.1);
+  color: #f8fafc;
+}
+
+/* 3D Tile Realism, Specular Glare & Callout Annotations */
+.tga-3d-wrap {
+  position: relative;
+}
+
+.tga-3d-card {
+  position: relative;
+  border-radius: 18px;
+  background: linear-gradient(165deg, rgba(255, 255, 255, 0.92) 0%, rgba(248, 250, 254, 0.84) 100%);
+  backdrop-filter: blur(20px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  box-shadow:
+    0 12px 24px -12px rgba(20, 41, 75, 0.22),
+    0 2px 6px rgba(20, 41, 75, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  transform-style: preserve-3d;
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 180ms ease;
+  will-change: transform;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.tga-3d-card.is-hovered {
+  box-shadow:
+    0 22px 36px -14px rgba(20, 41, 75, 0.3),
+    0 6px 14px rgba(20, 41, 75, 0.1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.98);
+}
+
+.tga-3d-card.is-pinned {
+  border-color: #d5ad65;
+  box-shadow:
+    0 0 0 2px rgba(213, 173, 101, 0.4),
+    0 18px 30px -12px rgba(20, 41, 75, 0.28);
+}
+
+.tga-3d-glare {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 180ms ease;
+  background: radial-gradient(
+    360px circle at var(--gx, 50%) var(--gy, 50%),
+    rgba(255, 255, 255, 0.6),
+    rgba(213, 173, 101, 0.14) 35%,
+    transparent 70%
+  );
+  z-index: 2;
+}
+
+.tga-3d-card.is-hovered .tga-3d-glare {
+  opacity: 1;
+}
+
+.tga-3d-content {
+  position: relative;
+  z-index: 1;
+  transform: translateZ(14px);
+}
+
+.tga-3d-pin-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 3;
+  border: 1px solid rgba(20, 41, 75, 0.14);
+  background: rgba(255, 255, 255, 0.92);
+  color: #14294b;
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.tga-3d-annotation {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #14294b;
+  color: #f8fafc;
+  border-left: 3px solid #d5ad65;
+  box-shadow: 0 12px 24px -8px rgba(15, 23, 42, 0.35);
+  font-size: 0.76rem;
+  line-height: 1.4;
+}
+
+.tga-3d-annotation-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.tga-3d-badge {
+  background: rgba(213, 173, 101, 0.2);
+  color: #f3d28a;
+  border: 1px solid rgba(213, 173, 101, 0.45);
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-size: 0.68rem;
+  font-weight: 600;
+}
+
+.tga-3d-annotation p {
+  margin: 0;
+  color: #e2e8f0;
+}
+
+.tga-3d-hint {
+  display: inline-block;
+  margin-top: 5px;
+  font-size: 0.68rem;
+  color: #94a3b8;
+}
+
+/* Three.js 3D Trajectory Stage */
+.tga-stage-3d-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tga-stage-3d-canvas {
+  width: 100%;
+  height: 230px;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid rgba(20, 41, 75, 0.08);
+}
+
+.tga-stage-3d-callout {
+  border-radius: 14px;
+  background: #0f172a;
+  color: #f8fafc;
+  padding: 10px 14px;
+  border-left: 3px solid #d5ad65;
+  font-size: 0.78rem;
+}
+
+.tga-stage-3d-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.tga-stage-3d-tag {
+  background: rgba(213, 173, 101, 0.2);
+  color: #f3d28a;
+  border: 1px solid rgba(213, 173, 101, 0.45);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+.tga-stage-3d-callout p {
+  margin: 0;
+  color: #cbd5e1;
+  font-size: 0.74rem;
+}
+
+.tga-stage-3d-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.tga-stage-chip {
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.08);
+  color: #cbd5e1;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  cursor: pointer;
+}
+
+.tga-stage-chip.is-selected {
+  background: #d5ad65;
+  color: #0f172a;
+  border-color: transparent;
+}
+
+/* Compact Attendance Strip & 15m Idle Presence Pill */
+.tga-att-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(20, 41, 75, 0.1);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
+  flex-shrink: 0;
+}
+
+.tga-presence-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  border: 1px solid transparent;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tga-presence-pill.is-active {
+  background: rgba(16, 185, 129, 0.12);
+  color: #065f46;
+  border-color: rgba(16, 185, 129, 0.28);
+}
+
+.tga-presence-pill.is-away {
+  background: rgba(239, 68, 68, 0.14);
+  color: #991b1b;
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.tga-presence-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.tga-att-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+
+.tga-att-btn {
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(20, 41, 75, 0.1);
+  background: #f5f7fb;
+  color: #14294b;
+  font-size: 0.7rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, transform 140ms ease;
+}
+
+.tga-att-btn:hover {
+  background: #e7b84b;
+  color: #14294b;
+  border-color: transparent;
+}
