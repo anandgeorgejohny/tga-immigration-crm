@@ -54,7 +54,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLogin }) => {
   return (
     <div
       className="relative min-h-screen w-full overflow-hidden bg-cover bg-center bg-no-repeat flex items-center justify-end px-6 sm:px-12 lg:px-20"
-      style={{ backgroundImage: "url('/images/login-bg.jpg')" }}
+      style={{ backgroundImage: "url('./images/login-bg.jpg')" }}
     >
       {/* Subtle right-side atmospheric readability gradient */}
       <div className="pointer-events-none absolute inset-0 bg-gradient-to-l from-slate-950/30 via-transparent to-transparent" />

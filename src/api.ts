@@ -1,3 +1,5 @@
+import { handleStaticFallback } from './staticDemoBackend';
+
 export interface User {
   id: number;
   username: string;
@@ -27,7 +29,16 @@ export async function apiFetch<T = any>(url: string, options: RequestInit = {}):
   };
   if (token) headers.Authorization = `Bearer ${token}`;
 
+  const isStaticHost = typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
+  if (isStaticHost) {
+    return handleStaticFallback(url, options) as Promise<T>;
+  }
+
   const res = await fetch(url, { ...options, headers });
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json') && res.status === 404) {
+    return handleStaticFallback(url, options) as Promise<T>;
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || `Request failed (${res.status})`);
