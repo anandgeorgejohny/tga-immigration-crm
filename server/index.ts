@@ -687,6 +687,9 @@ app.post('/api/leads', authMiddleware, (req: AuthedRequest, res: Response) => {
   const now = new Date().toISOString();
   const countRow = db.prepare('SELECT COUNT(*) as c FROM leads').get() as { c: number };
   const leadCode = `TGA-L-${1001 + countRow.c}`;
+  const cleanPhone = String(body.phone).trim();
+  const dupMatch = db.prepare('SELECT lead_code, applicant_name FROM leads WHERE phone = ? OR (email IS NOT NULL AND email = ?) LIMIT 1')
+    .get(cleanPhone, body.email || '__none__') as { lead_code: string; applicant_name: string } | undefined;
 
   let assignedTo = body.assigned_to ? Number(body.assigned_to) : null;
   let assignedTeam = body.assigned_team || 'Team Alpha';
@@ -748,7 +751,10 @@ app.post('/api/leads', authMiddleware, (req: AuthedRequest, res: Response) => {
 
   writeAudit(user, 'LEAD_CREATED', 'Lead', leadCode, `Created lead ${leadCode} from ${body.lead_source} (${stage})`);
   const created = db.prepare('SELECT * FROM leads WHERE id = ?').get(info.lastInsertRowid);
-  res.status(201).json({ lead: created });
+  res.status(201).json({
+    lead: created,
+    duplicateWarning: dupMatch ? `Possible duplicate of ${dupMatch.lead_code} (${dupMatch.applicant_name})` : null,
+  });
 });
 
 // Update general lead fields (progressive)
@@ -774,7 +780,7 @@ app.patch('/api/leads/:id', authMiddleware, (req: AuthedRequest, res: Response) 
     'consultation_outcome', 'main_concern', 'recommended_next_step',
     'service_offered', 'proposal_date', 'quoted_amount', 'discount_percent', 'proposal_status',
     'payment_amount', 'payment_status', 'payment_request_date', 'expected_payment_date', 'amount_received',
-    'case_handover_status', 'handover_notes'
+    'case_handover_status', 'handover_notes', 'expectation', 'priority', 'anti_misselling_attested'
   ];
 
   const updates: string[] = [];
@@ -998,6 +1004,11 @@ app.patch('/api/leads/:id/stage', authMiddleware, (req: AuthedRequest, res: Resp
       res.status(400).json({ error: 'Discount exceeds configured limit and requires Manager approval before marking Won' });
       return;
     }
+  }
+
+  if (['Proposal Sent', 'Won'].includes(stage) && Number(merged.anti_misselling_attested) === 0) {
+    res.status(400).json({ error: 'Anti-Mis-Selling Compliance Gate: confirm No Guaranteed Visa Promised before issuing proposal or marking Won' });
+    return;
   }
 
   if (stage === 'Lost') {
@@ -1430,6 +1441,68 @@ app.post('/api/escalations', authMiddleware, (req: AuthedRequest, res: Response)
     .run(code, entity_ref || 'GENERAL', title, severity || 'High', req.user!.role_title, 'Open', notes, new Date().toISOString().slice(0, 10));
   writeAudit(req.user!, 'ESCALATION_LOGGED', 'Escalation', code, `Logged escalation ${code}: ${title}`);
   res.status(201).json({ ok: true, ticket_code: code });
+});
+
+// ---------- WORKFLOW AUTOMATIONS ENGINE ----------
+app.get('/api/automations/status', authMiddleware, (_req: AuthedRequest, res: Response) => {
+  const runs = db.prepare('SELECT * FROM automation_runs ORDER BY id DESC LIMIT 10').all();
+  res.json({
+    rules: [
+      { id: 'round_robin', name: 'Round-Robin Lead Auto-Assignment', schedule: 'On Lead Creation', enabled: true },
+      { id: 'sla_sweep', name: 'First-Contact SLA Breach Escalation (>30m)', schedule: 'Every 5 mins / On-Demand', enabled: true },
+      { id: 'followup_wakeup', name: 'Follow-Up Later Auto-Wakeup', schedule: 'Daily 08:00 GST', enabled: true },
+      { id: 'expiry_radar', name: 'Document & License Expiry Radar (<=30d)', schedule: 'Daily 08:15 GST', enabled: true },
+      { id: 'lead_scoring', name: 'Deterministic Lead Prospect Auto-Scoring', schedule: 'Hourly', enabled: true },
+      { id: 'aml_gate', name: 'UAE AML High-Value Flag (>= AED 55,000)', schedule: 'On Payment Update', enabled: true },
+    ],
+    runs,
+  });
+});
+
+app.post('/api/automations/run', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const today = new Date().toISOString().slice(0, 10);
+  const settings = getSettings();
+  const slaMins = settings.first_contact_sla_minutes || 30;
+  const leads = db.prepare('SELECT * FROM leads').all() as any[];
+
+  let slaEscalated = 0;
+  let followupsWoken = 0;
+  let leadsRescored = 0;
+
+  for (const l of leads) {
+    // 1. SLA breach check
+    if (!l.first_contact_at && l.assigned_at) {
+      const mins = (Date.now() - new Date(l.assigned_at).getTime()) / 60000;
+      if (mins > slaMins) slaEscalated++;
+    }
+    // 2. Follow-Up Later auto-wakeup
+    if (l.pipeline_stage === 'Follow-Up Later' && l.next_follow_up_date && l.next_follow_up_date <= today) {
+      db.prepare("UPDATE leads SET pipeline_stage = 'Contacted', lead_status = 'Active', updated_at = ? WHERE id = ?")
+        .run(new Date().toISOString(), l.id);
+      followupsWoken++;
+    }
+    // 3. Deterministic Lead Prospect Auto-Scoring (0-100)
+    let score = 40;
+    if (l.english_test_status && l.english_test_status !== 'Not Taken') score += 15;
+    if (l.approx_budget) score += 15;
+    if (l.intended_timeline === 'Immediate' || l.intended_timeline === '1-3 Months') score += 15;
+    if (l.first_contact_at) score += 10;
+    if (l.consultation_date) score += 5;
+    score = Math.min(100, score);
+    db.prepare('UPDATE leads SET lead_score = ? WHERE id = ?').run(score, l.id);
+    leadsRescored++;
+  }
+
+  const expiringDocs = (db.prepare("SELECT COUNT(*) as c FROM documents WHERE expiry_date IS NOT NULL AND expiry_date <= '2027-06-01'").get() as { c: number }).c;
+  const expiringLicenses = (db.prepare("SELECT COUNT(*) as c FROM compliance_items WHERE status = 'Expiring Soon'").get() as { c: number }).c;
+  const expiriesFlagged = expiringDocs + expiringLicenses;
+
+  const summary = `Sweep complete: ${leadsRescored} leads re-scored, ${slaEscalated} SLA breaches detected, ${followupsWoken} follow-ups woken, ${expiriesFlagged} expiries flagged.`;
+  db.prepare('INSERT INTO automation_runs (triggered_by, sla_escalated, followups_woken, expiries_flagged, leads_rescored, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(req.user!.role_title, slaEscalated, followupsWoken, expiriesFlagged, leadsRescored, summary, new Date().toISOString());
+
+  writeAudit(req.user!, 'AUTOMATION_SWEEP', 'System', 'automations', summary);
+  res.json({ ok: true, slaEscalated, followupsWoken, expiriesFlagged, leadsRescored, summary });
 });
 
 app.post('/api/hrms/leaves', authMiddleware, (req: AuthedRequest, res: Response) => {

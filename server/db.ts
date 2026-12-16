@@ -364,6 +364,17 @@ export function initDatabase() {
       notes TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS automation_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      triggered_by TEXT NOT NULL,
+      sla_escalated INTEGER NOT NULL DEFAULT 0,
+      followups_woken INTEGER NOT NULL DEFAULT 0,
+      expiries_flagged INTEGER NOT NULL DEFAULT 0,
+      leads_rescored INTEGER NOT NULL DEFAULT 0,
+      summary TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
   `);
 
   const userCount = (db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number }).cnt;
@@ -763,4 +774,12 @@ function ensureTwelveRolesAndModuleData() {
     insEsca.run('ESC-101', 'TGA-L-1002', 'Discount >10% Approval Pending >24h', 'High', 'Sales Manager - Team Alpha', 'Open', 'Corporate client requested 15% discount on UK Skilled Worker package.', today);
     insEsca.run('ESC-102', 'FRD-2026-014', 'Employment Reference Verification Hold', 'Critical', 'Compliance Officer', 'In Review', 'Awaiting direct HR verification letter before embassy lodgement.', today);
   }
+
+  // Safely add expectation, priority, lead_score, anti_misselling_attested to leads
+  const cols = db.prepare('PRAGMA table_info(leads)').all() as { name: string }[];
+  const colNames = new Set(cols.map((c) => c.name));
+  if (!colNames.has('expectation')) db.exec("ALTER TABLE leads ADD COLUMN expectation TEXT DEFAULT 'Ready to Start'");
+  if (!colNames.has('priority')) db.exec("ALTER TABLE leads ADD COLUMN priority TEXT DEFAULT 'P2'");
+  if (!colNames.has('lead_score')) db.exec('ALTER TABLE leads ADD COLUMN lead_score INTEGER DEFAULT 72');
+  if (!colNames.has('anti_misselling_attested')) db.exec('ALTER TABLE leads ADD COLUMN anti_misselling_attested INTEGER DEFAULT 1');
 }

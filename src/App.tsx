@@ -18,6 +18,7 @@ import {
   AuditHistoryView,
   SettingsView,
 } from './components/GovernanceAndToolsView';
+import { AutomationCenterView } from './components/AutomationCenterView';
 import {
   AppointmentsView,
   MarketingHubView,
@@ -151,6 +152,7 @@ export function App() {
     finance: 'Finance & UAE VAT Invoices',
     compliance: 'Compliance, Licenses & AML',
     reports: 'Reports & Scoring',
+    automations: 'Workflow Automations & SLA',
     audit: 'Audit History',
     hrms: 'HRMS, Recruitment & Attendance',
     settings: 'CRM Settings',
@@ -273,6 +275,9 @@ export function App() {
                 <div className="space-y-1 mt-1">
                   {canViewReports && (
                     <NavItem active={activeTab === 'reports'} icon={<BarChart3 className="w-4 h-4" />} label="Reports & Scoring" onClick={() => { setActiveTab('reports'); setSidebarOpen(false); }} />
+                  )}
+                  {canViewAudit && (
+                    <NavItem active={activeTab === 'automations'} icon={<Settings className="w-4 h-4" />} label="Automations & SLA" onClick={() => { setActiveTab('automations'); setSidebarOpen(false); }} />
                   )}
                   {canViewAudit && (
                     <NavItem active={activeTab === 'audit'} icon={<History className="w-4 h-4" />} label="Audit History" onClick={() => { setActiveTab('audit'); setSidebarOpen(false); }} />
@@ -434,6 +439,7 @@ export function App() {
           {activeTab === 'finance' && canViewFinance && <FinanceView />}
           {activeTab === 'compliance' && canViewCompliance && <ComplianceView />}
           {activeTab === 'reports' && canViewReports && <ReportsScoringView />}
+          {activeTab === 'automations' && canViewAudit && <AutomationCenterView />}
           {activeTab === 'audit' && canViewAudit && <AuditHistoryView />}
           {activeTab === 'hrms' && <HrmsView />}
           {activeTab === 'settings' && canViewSettings && <SettingsView user={user} />}

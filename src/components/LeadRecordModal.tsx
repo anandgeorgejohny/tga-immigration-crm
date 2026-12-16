@@ -210,6 +210,9 @@ export const LeadRecordModal: React.FC<LeadRecordModalProps> = ({ leadId, user, 
               </span>
               <h2 className="text-lg font-bold">{lead.applicant_name}</h2>
               <span className="text-xs bg-white/15 px-2.5 py-0.5 rounded-full">{lead.pipeline_stage}</span>
+              <span className="text-[11px] bg-emerald-400/20 text-emerald-300 px-2 py-0.5 rounded-full font-semibold">
+                Score: {lead.lead_score ?? 72}/100 • {lead.priority || 'P2'}
+              </span>
             </div>
             <p className="text-xs text-slate-300 mt-1">
               {lead.email || 'No email'} • {lead.phone} • Source: {lead.lead_source} ({lead.campaign_name || 'Direct'}) • Owner: {lead.owner_role || 'Unassigned'}
@@ -253,7 +256,17 @@ export const LeadRecordModal: React.FC<LeadRecordModalProps> = ({ leadId, user, 
                 <Field label="Budget" value={stageFields.approx_budget || ''} onChange={(v) => setStageFields({ ...stageFields, approx_budget: v })} />
                 <Field label="Timeline" value={stageFields.intended_timeline || ''} onChange={(v) => setStageFields({ ...stageFields, intended_timeline: v })} />
                 <Field label="Next Action" value={stageFields.next_action || ''} onChange={(v) => setStageFields({ ...stageFields, next_action: v })} />
+                <SelectField label="Expectation" value={stageFields.expectation || 'Ready to Start'} options={['Ready to Start', 'Interested but Thinking', 'Needs Meeting', 'Future Follow-up', 'Callback Requested', 'DNQ']} onChange={(v) => setStageFields({ ...stageFields, expectation: v })} />
+                <SelectField label="Priority" value={stageFields.priority || 'P2'} options={['P1', 'P2', 'P3', 'P4']} onChange={(v) => setStageFields({ ...stageFields, priority: v })} />
               </div>
+              <label className="flex items-center gap-2 rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-2 text-[11px] font-semibold text-emerald-900">
+                <input
+                  type="checkbox"
+                  checked={Number(stageFields.anti_misselling_attested ?? 1) === 1}
+                  onChange={(e) => setStageFields({ ...stageFields, anti_misselling_attested: e.target.checked ? 1 : 0 })}
+                />
+                Anti-Mis-Selling: No Guaranteed Visa Promised
+              </label>
               <div>
                 <label className="block text-[11px] font-semibold text-slate-600 mb-1">Initial Requirement / Objective</label>
                 <textarea
