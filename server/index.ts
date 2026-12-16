@@ -1,0 +1,1526 @@
+import express, { Request, Response, NextFunction } from 'express';
+import cors from 'cors';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import fs from 'node:fs';
+import { db, initDatabase, hashPassword, PIPELINE_STAGES, LOST_REASONS } from './db.js';
+
+initDatabase();
+
+export const app = express();
+app.use(cors());
+app.use(express.json({ limit: '5mb' }));
+
+export interface AuthUser {
+  id: number;
+  username: string;
+  role:
+    | 'sales_executive'
+    | 'sales_manager'
+    | 'sales_head'
+    | 'operations_manager'
+    | 'administrator'
+    | 'reception'
+    | 'telecaller'
+    | 'senior_counsellor'
+    | 'documentation_officer'
+    | 'case_officer'
+    | 'compliance_officer'
+    | 'finance'
+    | 'hr'
+    | 'marketing';
+  role_title: string;
+  team: string;
+  branch: string;
+  avatar_code: string;
+}
+
+interface AuthedRequest extends Request {
+  user?: AuthUser;
+}
+
+const sessions = new Map<string, AuthUser>();
+
+function getSettings() {
+  const row = db.prepare("SELECT value_json FROM crm_settings WHERE key = 'config'").get() as { value_json: string } | undefined;
+  return row ? JSON.parse(row.value_json) : {};
+}
+
+function writeAudit(
+  actor: AuthUser | null,
+  actionType: string,
+  entityType: string,
+  entityId: string | number,
+  summary: string,
+  details?: Record<string, unknown>
+) {
+  db.prepare(`
+    INSERT INTO audit_logs (actor_user_id, actor_role, action_type, entity_type, entity_id, summary, details, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    actor?.id ?? null,
+    actor?.role_title ?? 'System',
+    actionType,
+    entityType,
+    String(entityId),
+    summary,
+    details ? JSON.stringify(details) : null,
+    new Date().toISOString()
+  );
+}
+
+function authMiddleware(req: AuthedRequest, res: Response, next: NextFunction) {
+  const header = req.headers.authorization;
+  const token = header?.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token || !sessions.has(token)) {
+    res.status(401).json({ error: 'Authentication required' });
+    return;
+  }
+  req.user = sessions.get(token);
+  next();
+}
+
+function requireRoles(...roles: AuthUser['role'][]) {
+  return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    if (!req.user || !roles.includes(req.user.role)) {
+      res.status(403).json({ error: 'Forbidden: insufficient role permissions' });
+      return;
+    }
+    next();
+  };
+}
+
+function computeCounsellorScore(userId: number, settings: any) {
+  const weights = settings.scoring_weights || {
+    lead_response: 20,
+    crm_discipline: 20,
+    sales_process: 25,
+    follow_up: 20,
+    conversion: 15,
+  };
+  const leads = db.prepare('SELECT * FROM leads WHERE assigned_to = ?').all(userId) as any[];
+  const activities = db.prepare('SELECT * FROM activities WHERE user_id = ?').all(userId) as any[];
+  const remarks = db.prepare('SELECT SUM(score_adjustment) as adj FROM manager_remarks WHERE target_user_id = ?').get(userId) as { adj: number | null };
+
+  const total = leads.length || 1;
+  const slaMins = settings.first_contact_sla_minutes || 30;
+  const contactedOnTime = leads.filter((l) => {
+    if (!l.first_contact_at || !l.assigned_at) return false;
+    const diff = (new Date(l.first_contact_at).getTime() - new Date(l.assigned_at).getTime()) / 60000;
+    return diff <= slaMins;
+  }).length;
+  const hasNextAction = leads.filter((l) => l.next_action && l.next_action.trim().length > 0).length;
+  const responseRaw = Math.min(1, (contactedOnTime / total) * 0.6 + (activities.length > 0 ? 0.2 : 0) + (hasNextAction / total) * 0.2);
+
+  const validClosed = leads.filter((l) => !['Lost', 'Disqualified'].includes(l.pipeline_stage) || l.lost_reason || l.disqualification_reason).length;
+  const hasFollowUpDate = leads.filter((l) => l.next_follow_up_date || ['Won', 'Lost', 'Disqualified'].includes(l.pipeline_stage)).length;
+  const disciplineRaw = Math.min(1, (validClosed / total) * 0.5 + (hasFollowUpDate / total) * 0.5);
+
+  const qualifiedOrBeyond = leads.filter((l) => ['Qualified', 'Consultation Booked', 'Consultation Completed', 'Proposal Sent', 'Payment Pending', 'Won'].includes(l.pipeline_stage)).length;
+  const consultCompleted = leads.filter((l) => l.consultation_outcome).length;
+  const proposalRecorded = leads.filter((l) => l.proposal_date).length;
+  const wonHandover = leads.filter((l) => l.pipeline_stage === 'Won' && l.case_handover_status === 'Handed Over').length;
+  const processRaw = Math.min(1, (qualifiedOrBeyond / total) * 0.35 + (consultCompleted / total) * 0.25 + (proposalRecorded / total) * 0.2 + (wonHandover / total) * 0.2);
+
+  const today = new Date().toISOString().slice(0, 10);
+  const overdueCount = leads.filter((l) => l.next_follow_up_date && l.next_follow_up_date < today && !['Won', 'Lost', 'Disqualified'].includes(l.pipeline_stage)).length;
+  const followUpRaw = Math.max(0, Math.min(1, 1 - overdueCount / total));
+
+  const wonCount = leads.filter((l) => l.pipeline_stage === 'Won').length;
+  const conversionRaw = Math.min(1, (wonCount / total) * 1.5 + (proposalRecorded / total) * 0.3);
+
+  const leadResponse = Math.round(responseRaw * weights.lead_response);
+  const crmDiscipline = Math.round(disciplineRaw * weights.crm_discipline);
+  const salesProcess = Math.round(processRaw * weights.sales_process);
+  const followUp = Math.round(followUpRaw * weights.follow_up);
+  const conversion = Math.round(conversionRaw * weights.conversion);
+  const adjustment = remarks?.adj || 0;
+  const totalScore = Math.max(0, Math.min(100, leadResponse + crmDiscipline + salesProcess + followUp + conversion + adjustment));
+
+  return {
+    totalScore,
+    breakdown: {
+      leadResponse,
+      crmDiscipline,
+      salesProcess,
+      followUp,
+      conversion,
+      adjustment,
+    },
+    metrics: {
+      totalLeads: leads.length,
+      contactedOnTime,
+      overdueFollowUps: overdueCount,
+      qualifiedOrBeyond,
+      wonCount,
+    },
+  };
+}
+
+// ---------- AUTH ----------
+app.post('/api/auth/login', (req: Request, res: Response) => {
+  const { username, password } = req.body || {};
+  if (!username || !password) {
+    res.status(400).json({ error: 'Username and password are required' });
+    return;
+  }
+  const user = db.prepare('SELECT * FROM users WHERE username = ? AND active = 1').get(String(username).trim()) as any;
+  if (!user || user.password_hash !== hashPassword(String(password))) {
+    res.status(401).json({ error: 'Invalid username or password' });
+    return;
+  }
+  const token = crypto.randomBytes(24).toString('hex');
+  const authUser: AuthUser = {
+    id: user.id,
+    username: user.username,
+    role: user.role,
+    role_title: user.role_title,
+    team: user.team,
+    branch: user.branch,
+    avatar_code: user.avatar_code,
+  };
+  sessions.set(token, authUser);
+  writeAudit(authUser, 'USER_LOGIN', 'Auth', user.username, `${user.role_title} signed into TGA CRM`);
+  res.json({ token, user: authUser });
+});
+
+app.post('/api/auth/forgot-password', (req: Request, res: Response) => {
+  const { username } = req.body || {};
+  if (!username) {
+    res.status(400).json({ error: 'Please enter your role username' });
+    return;
+  }
+  writeAudit(null, 'PASSWORD_RESET_REQUEST', 'Auth', String(username), `Password reset requested for username: ${username}`);
+  res.json({
+    message: 'Password reset request logged. Please contact your System Administrator or Sales Head to issue a temporary credential.',
+  });
+});
+
+app.get('/api/auth/me', authMiddleware, (req: AuthedRequest, res: Response) => {
+  res.json({ user: req.user });
+});
+
+app.post('/api/auth/logout', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const header = req.headers.authorization;
+  const token = header?.startsWith('Bearer ') ? header.slice(7) : null;
+  if (token) sessions.delete(token);
+  res.json({ ok: true });
+});
+
+// ---------- USERS & ROLES ----------
+app.get('/api/users', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  if (user.role === 'sales_executive') {
+    // Sales Executives cannot view other counsellors' records/rankings
+    const self = db.prepare('SELECT id, username, role, role_title, team, branch, avatar_code FROM users WHERE id = ?').all(user.id);
+    res.json({ users: self });
+    return;
+  }
+  if (user.role === 'sales_manager') {
+    const teamUsers = db.prepare('SELECT id, username, role, role_title, team, branch, avatar_code, active FROM users WHERE team = ?').all(user.team);
+    res.json({ users: teamUsers });
+    return;
+  }
+  const all = db.prepare('SELECT id, username, role, role_title, team, branch, avatar_code, active FROM users').all();
+  res.json({ users: all });
+});
+
+app.patch('/api/users/:id/role', authMiddleware, requireRoles('administrator', 'sales_head'), (req: AuthedRequest, res: Response) => {
+  const targetId = Number(req.params.id);
+  const { role, role_title, team, branch } = req.body || {};
+  const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(targetId) as any;
+  if (!existing) {
+    res.status(404).json({ error: 'User not found' });
+    return;
+  }
+  db.prepare('UPDATE users SET role = ?, role_title = ?, team = ?, branch = ? WHERE id = ?').run(
+    role || existing.role,
+    role_title || existing.role_title,
+    team || existing.team,
+    branch || existing.branch,
+    targetId
+  );
+  writeAudit(req.user!, 'PERMISSION_CHANGE', 'User', targetId, `Updated role for ${existing.role_title} to ${role || existing.role}`);
+  res.json({ ok: true });
+});
+
+// ---------- DASHBOARD ----------
+app.get('/api/dashboard', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const today = new Date().toISOString().slice(0, 10);
+  const settings = getSettings();
+
+  if (user.role === 'sales_executive') {
+    const myLeads = db.prepare('SELECT * FROM leads WHERE assigned_to = ? ORDER BY updated_at DESC').all(user.id) as any[];
+    const myActivities = db.prepare('SELECT * FROM activities WHERE user_id = ? ORDER BY created_at DESC LIMIT 20').all(user.id) as any[];
+    const newToday = myLeads.filter((l) => l.received_at.slice(0, 10) === today || l.pipeline_stage === 'Assigned' || l.pipeline_stage === 'New Lead');
+    const notYetContacted = myLeads.filter((l) => !l.first_contact_at);
+    const followUpsDueToday = myLeads.filter((l) => l.next_follow_up_date === today && !['Won', 'Lost', 'Disqualified'].includes(l.pipeline_stage));
+    const overdueFollowUps = myLeads.filter((l) => l.next_follow_up_date && l.next_follow_up_date < today && !['Won', 'Lost', 'Disqualified'].includes(l.pipeline_stage));
+    const upcomingFollowUps = myLeads.filter((l) => l.next_follow_up_date && l.next_follow_up_date > today && !['Won', 'Lost', 'Disqualified'].includes(l.pipeline_stage));
+
+    const wonLeads = myLeads.filter((l) => l.pipeline_stage === 'Won');
+    const revenueCollected = wonLeads.reduce((sum, l) => sum + (Number(l.amount_received) || 0), 0);
+
+    // Strictly NO other counsellors' data, NO team rankings, NO management comments, NO score unless enabled
+    const response: Record<string, unknown> = {
+      roleView: 'sales_executive',
+      myNewLeads: newToday.map((l) => ({
+        ...l,
+        slaRemainingMinutes: l.assigned_at
+          ? Math.max(0, Math.round((settings.first_contact_sla_minutes || 30) - (Date.now() - new Date(l.assigned_at).getTime()) / 60000))
+          : 30,
+      })),
+      notYetContactedCount: notYetContacted.length,
+      followUps: {
+        dueToday: followUpsDueToday,
+        overdue: overdueFollowUps,
+        upcoming: upcomingFollowUps,
+      },
+      myPipelineCounts: {
+        New: myLeads.filter((l) => ['New Lead', 'Assigned'].includes(l.pipeline_stage)).length,
+        Contacted: myLeads.filter((l) => ['Contact Attempted', 'Contacted'].includes(l.pipeline_stage)).length,
+        Qualified: myLeads.filter((l) => l.pipeline_stage === 'Qualified').length,
+        Consultation: myLeads.filter((l) => ['Consultation Booked', 'Consultation Completed'].includes(l.pipeline_stage)).length,
+        Proposal: myLeads.filter((l) => l.pipeline_stage === 'Proposal Sent').length,
+        'Payment Pending': myLeads.filter((l) => l.pipeline_stage === 'Payment Pending').length,
+        'Follow-Up Later': myLeads.filter((l) => l.pipeline_stage === 'Follow-Up Later').length,
+      },
+      myActivitiesSummary: {
+        contactAttempts: myActivities.filter((a) => a.activity_type === 'Contact Attempt').length,
+        whatsappLogged: myActivities.filter((a) => a.contact_method === 'WhatsApp').length,
+        emailsLogged: myActivities.filter((a) => a.contact_method === 'Email').length,
+        consultations: myActivities.filter((a) => a.activity_type === 'Consultation').length,
+        proposalsSent: myLeads.filter((l) => l.proposal_date).length,
+        followUpsCompleted: myActivities.filter((a) => a.activity_type === 'Follow-Up').length,
+      },
+      myResults: {
+        totalAssigned: myLeads.length,
+        contacted: myLeads.filter((l) => l.first_contact_at).length,
+        qualified: myLeads.filter((l) => ['Qualified', 'Consultation Booked', 'Consultation Completed', 'Proposal Sent', 'Payment Pending', 'Won'].includes(l.pipeline_stage)).length,
+        consultationsBooked: myLeads.filter((l) => l.consultation_date).length,
+        proposalsSent: myLeads.filter((l) => l.proposal_date).length,
+        paidClients: wonLeads.length,
+        conversionRate: myLeads.length ? Math.round((wonLeads.length / myLeads.length) * 100) : 0,
+        revenueCollected,
+        overdueFollowUps: overdueFollowUps.length,
+      },
+      recentActivities: myActivities.slice(0, 8),
+    };
+
+    if (settings.show_own_score_to_exec) {
+      response.ownScore = computeCounsellorScore(user.id, settings).totalScore;
+    }
+
+    res.json(response);
+    return;
+  }
+
+  // Reception Dashboard
+  if (user.role === 'reception') {
+    const appts = db.prepare('SELECT * FROM appointments ORDER BY appt_date ASC, appt_time ASC').all() as any[];
+    const leads = db.prepare('SELECT * FROM leads ORDER BY created_at DESC').all() as any[];
+    res.json({
+      roleView: 'reception',
+      kpis: {
+        todaysAppointments: appts.filter((a) => a.appt_date === today).length,
+        newLeadsAdded: leads.filter((l) => l.received_at.slice(0, 10) === today).length,
+        pendingFollowUps: leads.filter((l) => l.next_follow_up_date === today).length,
+        callbacksPending: appts.filter((a) => a.status === 'Pending Callback').length,
+      },
+      appointments: appts,
+      recentLeads: leads.slice(0, 8),
+    });
+    return;
+  }
+
+  // Telecaller Dashboard
+  if (user.role === 'telecaller') {
+    const leads = db.prepare('SELECT * FROM leads ORDER BY updated_at DESC').all() as any[];
+    const acts = db.prepare('SELECT * FROM activities ORDER BY created_at DESC LIMIT 20').all() as any[];
+    const qualified = leads.filter((l) => ['Qualified', 'Consultation Booked', 'Consultation Completed', 'Proposal Sent', 'Payment Pending', 'Won'].includes(l.pipeline_stage));
+    res.json({
+      roleView: 'telecaller',
+      kpis: {
+        callsMadeToday: acts.filter((a) => a.contact_method === 'Phone').length,
+        connectedCalls: acts.filter((a) => a.outcome === 'Contacted successfully').length,
+        qualifiedLeads: qualified.length,
+        followUpReminders: leads.filter((l) => l.next_follow_up_date && l.next_follow_up_date <= today).length,
+        conversionPct: leads.length ? Math.round((qualified.length / leads.length) * 100) : 0,
+      },
+      callQueue: leads.filter((l) => ['New Lead', 'Assigned', 'Contact Attempted', 'Contacted'].includes(l.pipeline_stage)),
+      recentActivities: acts.slice(0, 8),
+    });
+    return;
+  }
+
+  // Senior Counsellor Dashboard
+  if (user.role === 'senior_counsellor') {
+    const appts = db.prepare('SELECT * FROM appointments ORDER BY appt_date ASC').all() as any[];
+    const leads = db.prepare('SELECT * FROM leads ORDER BY updated_at DESC').all() as any[];
+    const hotLeads = leads.filter((l) => l.lead_quality === 'Hot');
+    const won = leads.filter((l) => l.pipeline_stage === 'Won');
+    res.json({
+      roleView: 'senior_counsellor',
+      kpis: {
+        todaysConsultations: appts.filter((a) => a.appt_date === today).length,
+        hotLeads: hotLeads.length,
+        conversionRate: leads.length ? Math.round((won.length / leads.length) * 100) : 0,
+        pendingAssessments: leads.filter((l) => ['Contacted', 'Qualified'].includes(l.pipeline_stage)).length,
+        casesNeedingAttention: leads.filter((l) => l.next_follow_up_date && l.next_follow_up_date < today).length,
+      },
+      hotLeadsList: hotLeads.slice(0, 8),
+      appointments: appts.slice(0, 6),
+    });
+    return;
+  }
+
+  // Documentation Officer Dashboard
+  if (user.role === 'documentation_officer') {
+    const docs = db.prepare('SELECT * FROM documents WHERE archived = 0 ORDER BY uploaded_at DESC').all() as any[];
+    const cases = db.prepare('SELECT * FROM cases').all() as any[];
+    res.json({
+      roleView: 'documentation_officer',
+      kpis: {
+        pendingDocuments: docs.filter((d) => !d.verified).length,
+        verifiedDocuments: docs.filter((d) => d.verified).length,
+        expiringDocuments: docs.filter((d) => d.expiry_date && d.expiry_date <= '2027-06-01').length,
+        casesReadyForSubmission: cases.filter((c) => c.progress_percent >= 65).length,
+      },
+      documents: docs,
+      cases: cases.slice(0, 6),
+    });
+    return;
+  }
+
+  // Case Processing Officer Dashboard
+  if (user.role === 'case_officer') {
+    const cases = db.prepare('SELECT * FROM cases ORDER BY created_at DESC').all() as any[];
+    const tasks = db.prepare('SELECT * FROM case_tasks').all() as any[];
+    res.json({
+      roleView: 'case_officer',
+      kpis: {
+        casesInProgress: cases.filter((c) => c.status === 'In Progress').length,
+        submittedCases: cases.filter((c) => c.status === 'Lodged').length,
+        awaitingClientAction: tasks.filter((t) => t.status === 'Waiting Approval' || t.status === 'On Hold').length,
+        visaDecisionUpdates: cases.filter((c) => c.status === 'Granted').length,
+      },
+      cases,
+      tasks: tasks.filter((t) => t.status !== 'Completed').slice(0, 8),
+    });
+    return;
+  }
+
+  // Compliance Officer Dashboard
+  if (user.role === 'compliance_officer') {
+    const items = db.prepare('SELECT * FROM compliance_items ORDER BY id DESC').all() as any[];
+    const logs = db.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 10').all() as any[];
+    res.json({
+      roleView: 'compliance_officer',
+      kpis: {
+        complianceAlerts: items.filter((i) => i.severity !== 'Normal').length,
+        casesFlagged: items.filter((i) => i.status === 'Flagged').length,
+        contractsExpiring: items.filter((i) => i.status === 'Expiring Soon').length,
+        auditCompletionRate: 96,
+      },
+      items,
+      recentAudits: logs,
+    });
+    return;
+  }
+
+  // Finance / Accounts Dashboard
+  if (user.role === 'finance') {
+    const invoices = db.prepare('SELECT * FROM invoices ORDER BY id DESC').all() as any[];
+    const totalReceived = invoices.reduce((s, i) => s + (Number(i.paid_amount) || 0), 0);
+    const pendingInst = invoices.filter((i) => i.status === 'Partial' || i.status === 'Pending').reduce((s, i) => s + (i.total_amount - i.paid_amount), 0);
+    const overdueAmt = invoices.filter((i) => i.status === 'Overdue').reduce((s, i) => s + (i.total_amount - i.paid_amount), 0);
+    res.json({
+      roleView: 'finance',
+      kpis: {
+        paymentsReceived: totalReceived,
+        pendingInstalments: pendingInst,
+        overduePayments: overdueAmt,
+        monthlyRevenue: invoices.reduce((s, i) => s + (Number(i.total_amount) || 0), 0),
+      },
+      invoices,
+    });
+    return;
+  }
+
+  // HR Dashboard
+  if (user.role === 'hr') {
+    const users = db.prepare('SELECT id, role_title, team, branch FROM users WHERE active = 1').all() as any[];
+    const att = db.prepare('SELECT * FROM hrms_attendance ORDER BY id DESC').all() as any[];
+    const leaves = db.prepare("SELECT * FROM hrms_leaves WHERE status = 'Pending'").all() as any[];
+    const recruitment = db.prepare('SELECT * FROM hr_recruitment').all() as any[];
+    const training = db.prepare('SELECT * FROM hr_training').all() as any[];
+    res.json({
+      roleView: 'hr',
+      kpis: {
+        totalEmployees: users.length,
+        presentToday: att.length,
+        pendingLeaves: leaves.length,
+        openRoles: recruitment.length,
+        scheduledTraining: training.filter((t) => t.status === 'Scheduled').length,
+      },
+      attendance: att,
+      leaves,
+      recruitment,
+      training,
+    });
+    return;
+  }
+
+  // Marketing Team Dashboard
+  if (user.role === 'marketing') {
+    const campaigns = db.prepare('SELECT * FROM marketing_campaigns ORDER BY id DESC').all() as any[];
+    const leads = db.prepare('SELECT * FROM leads').all() as any[];
+    const totalSpend = campaigns.reduce((s, c) => s + (Number(c.spend) || 0), 0);
+    const totalInquiries = campaigns.reduce((s, c) => s + (Number(c.inquiries) || 0), 0);
+    res.json({
+      roleView: 'marketing',
+      kpis: {
+        activeCampaigns: campaigns.filter((c) => c.status === 'ACTIVE').length,
+        totalInquiries,
+        blendedCpl: totalInquiries ? Math.round((totalSpend / totalInquiries) * 100) / 100 : 0,
+        monthlySpend: totalSpend,
+        leadsInCrm: leads.length,
+      },
+      campaigns,
+    });
+    return;
+  }
+
+  // Operations Manager Dashboard
+  if (user.role === 'operations_manager') {
+    const cases = db.prepare('SELECT * FROM cases ORDER BY created_at DESC').all() as any[];
+    const tasks = db.prepare('SELECT * FROM case_tasks').all() as any[];
+    const docs = db.prepare('SELECT * FROM documents WHERE archived = 0').all() as any[];
+    const pendingHandovers = db.prepare("SELECT * FROM leads WHERE pipeline_stage = 'Won' AND case_handover_status != 'Handed Over'").all() as any[];
+
+    res.json({
+      roleView: 'operations_manager',
+      kpis: {
+        activeCases: cases.filter((c) => c.status === 'In Progress').length,
+        lodgedCases: cases.filter((c) => c.status === 'Lodged').length,
+        grantedCases: cases.filter((c) => c.status === 'Granted').length,
+        pendingTasks: tasks.filter((t) => t.status !== 'Completed').length,
+        unverifiedDocs: docs.filter((d) => !d.verified).length,
+        pendingHandovers: pendingHandovers.length,
+      },
+      cases,
+      pendingHandovers,
+      urgentTasks: tasks.filter((t) => t.status !== 'Completed').slice(0, 8),
+    });
+    return;
+  }
+
+  // Sales Manager / Sales Head / Administrator Dashboard
+  const isTeamScoped = user.role === 'sales_manager';
+  const leads = isTeamScoped
+    ? (db.prepare('SELECT l.*, u.role_title as owner_role FROM leads l LEFT JOIN users u ON l.assigned_to = u.id WHERE l.assigned_team = ?').all(user.team) as any[])
+    : (db.prepare('SELECT l.*, u.role_title as owner_role FROM leads l LEFT JOIN users u ON l.assigned_to = u.id').all() as any[]);
+
+  const counsellors = isTeamScoped
+    ? (db.prepare("SELECT id, role_title, team, branch, avatar_code FROM users WHERE role = 'sales_executive' AND team = ?").all(user.team) as any[])
+    : (db.prepare("SELECT id, role_title, team, branch, avatar_code FROM users WHERE role = 'sales_executive'").all() as any[]);
+
+  const cases = db.prepare('SELECT * FROM cases ORDER BY created_at DESC').all() as any[];
+  const attendance = db.prepare('SELECT * FROM hrms_attendance WHERE work_date = ?').all(today) as any[];
+  const leaves = db.prepare("SELECT * FROM hrms_leaves WHERE status = 'Pending'").all() as any[];
+
+  const wonLeads = leads.filter((l) => l.pipeline_stage === 'Won');
+  const lostLeads = leads.filter((l) => l.pipeline_stage === 'Lost');
+  const revenueCollected = wonLeads.reduce((s, l) => s + (Number(l.amount_received) || 0), 0);
+  const pendingReceivables = leads
+    .filter((l) => l.pipeline_stage === 'Payment Pending')
+    .reduce((s, l) => s + Math.max(0, (Number(l.payment_amount) || 0) - (Number(l.amount_received) || 0)), 0);
+  const weightedPipeline = leads
+    .filter((l) => !['Won', 'Lost', 'Disqualified'].includes(l.pipeline_stage))
+    .reduce((s, l) => s + (Number(l.quoted_amount) || 12000) * 0.5, 0);
+
+  const counsellorPerformance = counsellors.map((c) => {
+    const score = computeCounsellorScore(c.id, settings);
+    const cLeads = leads.filter((l) => l.assigned_to === c.id);
+    const cWon = cLeads.filter((l) => l.pipeline_stage === 'Won');
+    return {
+      id: c.id,
+      role_title: c.role_title,
+      team: c.team,
+      branch: c.branch,
+      avatar_code: c.avatar_code,
+      totalLeads: cLeads.length,
+      wonCount: cWon.length,
+      revenue: cWon.reduce((s, l) => s + (Number(l.amount_received) || 0), 0),
+      score: score.totalScore,
+      breakdown: score.breakdown,
+      overdueFollowUps: score.metrics.overdueFollowUps,
+    };
+  });
+
+  const stageDistribution = PIPELINE_STAGES.map((stage) => ({
+    stage,
+    count: leads.filter((l) => l.pipeline_stage === stage).length,
+  })).filter((s) => s.count > 0 || ['New Lead', 'Contacted', 'Qualified', 'Consultation Booked', 'Proposal Sent', 'Won'].includes(s.stage));
+
+  const sourceBreakdown = ['Meta Ads', 'Google Ads', 'WhatsApp', 'Website', 'Referral'].map((src) => ({
+    source: src,
+    total: leads.filter((l) => l.lead_source === src).length,
+    won: leads.filter((l) => l.lead_source === src && l.pipeline_stage === 'Won').length,
+  }));
+
+  const lostReasonBreakdown = LOST_REASONS.map((r) => ({
+    reason: r,
+    count: lostLeads.filter((l) => l.lost_reason === r).length,
+  })).filter((x) => x.count > 0);
+
+  res.json({
+    roleView: user.role,
+    kpis: {
+      totalLeads: leads.length,
+      leadsToday: leads.filter((l) => l.received_at.slice(0, 10) === today).length,
+      unassignedLeads: leads.filter((l) => !l.assigned_to).length,
+      notContacted: leads.filter((l) => !l.first_contact_at).length,
+      overdueFollowUps: leads.filter((l) => l.next_follow_up_date && l.next_follow_up_date < today && !['Won', 'Lost', 'Disqualified'].includes(l.pipeline_stage)).length,
+      consultationsBooked: leads.filter((l) => l.pipeline_stage === 'Consultation Booked').length,
+      proposalsPending: leads.filter((l) => l.pipeline_stage === 'Proposal Sent').length,
+      paymentsPending: leads.filter((l) => l.pipeline_stage === 'Payment Pending').length,
+      discountApprovalsPending: leads.filter((l) => l.discount_approval_status === 'Pending').length,
+      wonCount: wonLeads.length,
+      lostCount: lostLeads.length,
+      winRate: leads.length ? Math.round((wonLeads.length / leads.length) * 100) : 0,
+      revenueCollected,
+      pendingReceivables,
+      weightedPipeline,
+      activeCases: cases.filter((c) => c.status === 'In Progress').length,
+      lodgedCases: cases.filter((c) => c.status === 'Lodged').length,
+      grantedCases: cases.filter((c) => c.status === 'Granted').length,
+      staffOnDuty: attendance.length,
+      pendingLeaves: leaves.length,
+    },
+    stageDistribution,
+    sourceBreakdown,
+    lostReasonBreakdown,
+    counsellorPerformance,
+    cases: cases.slice(0, 6),
+    recentLeads: leads.slice(0, 8),
+  });
+});
+
+// ---------- LEADS ----------
+app.get('/api/leads', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  let rows: any[] = [];
+  if (user.role === 'sales_executive') {
+    rows = db.prepare(`
+      SELECT l.*, u.role_title as owner_role
+      FROM leads l
+      LEFT JOIN users u ON l.assigned_to = u.id
+      WHERE l.assigned_to = ?
+      ORDER BY l.updated_at DESC
+    `).all(user.id) as any[];
+  } else if (user.role === 'sales_manager') {
+    rows = db.prepare(`
+      SELECT l.*, u.role_title as owner_role
+      FROM leads l
+      LEFT JOIN users u ON l.assigned_to = u.id
+      WHERE l.assigned_team = ? OR l.assigned_to IS NULL
+      ORDER BY l.updated_at DESC
+    `).all(user.team) as any[];
+  } else {
+    rows = db.prepare(`
+      SELECT l.*, u.role_title as owner_role
+      FROM leads l
+      LEFT JOIN users u ON l.assigned_to = u.id
+      ORDER BY l.updated_at DESC
+    `).all() as any[];
+  }
+  res.json({ leads: rows, stages: PIPELINE_STAGES, lostReasons: LOST_REASONS });
+});
+
+app.get('/api/leads/:id', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const id = Number(req.params.id);
+  const lead = db.prepare(`
+    SELECT l.*, u.role_title as owner_role
+    FROM leads l
+    LEFT JOIN users u ON l.assigned_to = u.id
+    WHERE l.id = ?
+  `).get(id) as any;
+
+  if (!lead) {
+    res.status(404).json({ error: 'Lead not found' });
+    return;
+  }
+  if (user.role === 'sales_executive' && lead.assigned_to !== user.id) {
+    res.status(403).json({ error: 'Access denied: you can only view your own assigned leads' });
+    return;
+  }
+  if (user.role === 'sales_manager' && lead.assigned_team !== user.team && lead.assigned_to !== null) {
+    res.status(403).json({ error: 'Access denied: lead belongs to another team' });
+    return;
+  }
+
+  const activities = db.prepare(`
+    SELECT a.*, u.role_title as actor_role
+    FROM activities a
+    JOIN users u ON a.user_id = u.id
+    WHERE a.lead_id = ?
+    ORDER BY a.created_at DESC
+  `).all(id);
+
+  const docs = db.prepare('SELECT * FROM documents WHERE lead_id = ? AND archived = 0').all(id);
+  const agreements = db.prepare('SELECT * FROM agreements WHERE lead_id = ?').all(id);
+
+  res.json({ lead, activities, documents: docs, agreements });
+});
+
+app.post('/api/leads', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const body = req.body || {};
+  if (!body.applicant_name || !body.phone || !body.lead_source) {
+    res.status(400).json({ error: 'Applicant name, phone, and lead source are required' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const countRow = db.prepare('SELECT COUNT(*) as c FROM leads').get() as { c: number };
+  const leadCode = `TGA-L-${1001 + countRow.c}`;
+
+  let assignedTo = body.assigned_to ? Number(body.assigned_to) : null;
+  let assignedTeam = body.assigned_team || 'Team Alpha';
+  let assignedBranch = body.assigned_branch || 'Dubai HQ';
+
+  if (user.role === 'sales_executive') {
+    assignedTo = user.id;
+    assignedTeam = user.team;
+    assignedBranch = user.branch;
+  } else if (!assignedTo) {
+    // Auto-assign round robin to active sales executive
+    const execs = db.prepare("SELECT id, team, branch FROM users WHERE role = 'sales_executive' AND active = 1").all() as any[];
+    if (execs.length > 0) {
+      const picked = execs[countRow.c % execs.length];
+      assignedTo = picked.id;
+      assignedTeam = picked.team;
+      assignedBranch = picked.branch;
+    }
+  } else {
+    const assignee = db.prepare('SELECT team, branch FROM users WHERE id = ?').get(assignedTo) as any;
+    if (assignee) {
+      assignedTeam = assignee.team;
+      assignedBranch = assignee.branch;
+    }
+  }
+
+  const stage = assignedTo ? 'Assigned' : 'New Lead';
+  const info = db.prepare(`
+    INSERT INTO leads (
+      lead_code, applicant_name, email, phone, original_enquiry, lead_source, campaign_name,
+      assigned_to, assigned_team, assigned_branch, received_at, assigned_at, assigned_by,
+      intended_destination, visa_category, current_emirate, lead_quality, next_action, next_follow_up_date,
+      pipeline_stage, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    leadCode,
+    String(body.applicant_name).trim(),
+    body.email || null,
+    String(body.phone).trim(),
+    body.original_enquiry || null,
+    body.lead_source,
+    body.campaign_name || 'Direct Organic',
+    assignedTo,
+    assignedTeam,
+    assignedBranch,
+    now,
+    assignedTo ? now : null,
+    user.id,
+    body.intended_destination || null,
+    body.visa_category || null,
+    body.current_emirate || 'Dubai',
+    body.lead_quality || 'Warm',
+    body.next_action || 'First contact outreach within 30 mins',
+    body.next_follow_up_date || now.slice(0, 10),
+    stage,
+    now,
+    now
+  );
+
+  writeAudit(user, 'LEAD_CREATED', 'Lead', leadCode, `Created lead ${leadCode} from ${body.lead_source} (${stage})`);
+  const created = db.prepare('SELECT * FROM leads WHERE id = ?').get(info.lastInsertRowid);
+  res.status(201).json({ lead: created });
+});
+
+// Update general lead fields (progressive)
+app.patch('/api/leads/:id', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM leads WHERE id = ?').get(id) as any;
+  if (!existing) {
+    res.status(404).json({ error: 'Lead not found' });
+    return;
+  }
+  if (user.role === 'sales_executive' && existing.assigned_to !== user.id) {
+    res.status(403).json({ error: 'Forbidden: cannot edit another counsellor lead' });
+    return;
+  }
+
+  const allowedFields = [
+    'applicant_name', 'email', 'phone', 'intended_destination', 'visa_category', 'current_emirate',
+    'nationality', 'education_level', 'occupation', 'work_experience', 'english_test_status',
+    'marital_status', 'dependants', 'approx_budget', 'intended_timeline', 'preferred_language',
+    'initial_requirement', 'lead_quality', 'next_follow_up_date', 'next_action',
+    'consultation_date', 'consultation_time', 'consultation_type', 'consultation_confirmed',
+    'consultation_outcome', 'main_concern', 'recommended_next_step',
+    'service_offered', 'proposal_date', 'quoted_amount', 'discount_percent', 'proposal_status',
+    'payment_amount', 'payment_status', 'payment_request_date', 'expected_payment_date', 'amount_received',
+    'case_handover_status', 'handover_notes'
+  ];
+
+  const updates: string[] = [];
+  const values: unknown[] = [];
+  for (const field of allowedFields) {
+    if (Object.prototype.hasOwnProperty.call(req.body, field)) {
+      updates.push(`${field} = ?`);
+      values.push(req.body[field]);
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(req.body, 'discount_percent')) {
+    const settings = getSettings();
+    const limit = settings.discount_approval_limit ?? 10;
+    const disc = Number(req.body.discount_percent) || 0;
+    updates.push('discount_approval_status = ?');
+    values.push(disc > limit ? 'Pending' : disc > 0 ? 'Approved' : 'None');
+  }
+
+  if (updates.length === 0) {
+    res.json({ lead: existing });
+    return;
+  }
+
+  updates.push('updated_at = ?');
+  values.push(new Date().toISOString());
+  values.push(id);
+
+  db.prepare(`UPDATE leads SET ${updates.join(', ')} WHERE id = ?`).run(...(values as any[]));
+  if (Object.prototype.hasOwnProperty.call(req.body, 'payment_status') || Object.prototype.hasOwnProperty.call(req.body, 'amount_received')) {
+    writeAudit(user, 'PAYMENT_UPDATE', 'Lead', existing.lead_code, `Updated payment details on ${existing.lead_code}`);
+  }
+  const updated = db.prepare('SELECT l.*, u.role_title as owner_role FROM leads l LEFT JOIN users u ON l.assigned_to = u.id WHERE l.id = ?').get(id);
+  res.json({ lead: updated });
+});
+
+// Reassign lead (Manager / Sales Head / Admin only)
+app.post('/api/leads/:id/reassign', authMiddleware, requireRoles('sales_manager', 'sales_head', 'administrator'), (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const id = Number(req.params.id);
+  const { assigned_to, reassignment_reason } = req.body || {};
+  const existing = db.prepare('SELECT * FROM leads WHERE id = ?').get(id) as any;
+  if (!existing) {
+    res.status(404).json({ error: 'Lead not found' });
+    return;
+  }
+  const targetUser = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(assigned_to)) as any;
+  if (!targetUser) {
+    res.status(400).json({ error: 'Target counsellor not found' });
+    return;
+  }
+  if (user.role === 'sales_manager' && targetUser.team !== user.team) {
+    res.status(403).json({ error: 'Sales Manager can only reassign within their own team' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  db.prepare(`
+    UPDATE leads SET assigned_to = ?, assigned_team = ?, assigned_branch = ?, assigned_at = ?, assigned_by = ?, reassignment_reason = ?, updated_at = ?
+    WHERE id = ?
+  `).run(targetUser.id, targetUser.team, targetUser.branch, now, user.id, reassignment_reason || 'Manager reassignment', now, id);
+
+  writeAudit(user, 'LEAD_REASSIGNED', 'Lead', existing.lead_code, `Reassigned ${existing.lead_code} to ${targetUser.role_title}`, {
+    reason: reassignment_reason || 'Manager reassignment',
+  });
+  res.json({ ok: true });
+});
+
+// Approve or Reject Discount (Manager / Sales Head / Admin)
+app.post('/api/leads/:id/discount-approval', authMiddleware, requireRoles('sales_manager', 'sales_head', 'administrator'), (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const id = Number(req.params.id);
+  const { decision } = req.body || {};
+  if (!['Approved', 'Rejected'].includes(decision)) {
+    res.status(400).json({ error: 'Decision must be Approved or Rejected' });
+    return;
+  }
+  const existing = db.prepare('SELECT * FROM leads WHERE id = ?').get(id) as any;
+  if (!existing) {
+    res.status(404).json({ error: 'Lead not found' });
+    return;
+  }
+  db.prepare('UPDATE leads SET discount_approval_status = ?, discount_approved_by = ?, updated_at = ? WHERE id = ?')
+    .run(decision, user.id, new Date().toISOString(), id);
+
+  writeAudit(user, `DISCOUNT_${decision.toUpperCase()}`, 'Lead', existing.lead_code, `${decision} ${existing.discount_percent}% discount for ${existing.lead_code}`);
+  res.json({ ok: true });
+});
+
+// Log manual activity (no call recording)
+app.post('/api/leads/:id/activities', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM leads WHERE id = ?').get(id) as any;
+  if (!existing) {
+    res.status(404).json({ error: 'Lead not found' });
+    return;
+  }
+  if (user.role === 'sales_executive' && existing.assigned_to !== user.id) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+
+  const { activity_type, contact_method, outcome, notes, next_action, next_follow_up_date, new_stage } = req.body || {};
+  if (!contact_method || !outcome) {
+    res.status(400).json({ error: 'Contact method and outcome are required' });
+    return;
+  }
+  const isActive = !['Won', 'Lost', 'Disqualified'].includes(new_stage || existing.pipeline_stage);
+  if (isActive && (!next_action || !String(next_action).trim())) {
+    res.status(400).json({ error: 'Next action is required for an active lead' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO activities (lead_id, user_id, activity_type, contact_method, outcome, notes, next_action, next_follow_up_date, previous_stage, new_stage, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    user.id,
+    activity_type || 'Contact Attempt',
+    contact_method,
+    outcome,
+    notes || '',
+    next_action || existing.next_action,
+    next_follow_up_date || existing.next_follow_up_date,
+    existing.pipeline_stage,
+    new_stage || existing.pipeline_stage,
+    now
+  );
+
+  db.prepare(`
+    UPDATE leads
+    SET first_contact_at = COALESCE(first_contact_at, ?),
+        last_activity_at = ?,
+        next_action = COALESCE(?, next_action),
+        next_follow_up_date = COALESCE(?, next_follow_up_date),
+        updated_at = ?
+    WHERE id = ?
+  `).run(now, now, next_action || null, next_follow_up_date || null, now, id);
+
+  writeAudit(user, 'ACTIVITY_LOGGED', 'Lead', existing.lead_code, `Logged ${contact_method} (${outcome}) on ${existing.lead_code}`);
+  res.status(201).json({ ok: true });
+});
+
+// Progressive Stage Transition with strict server-side rules
+app.patch('/api/leads/:id/stage', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM leads WHERE id = ?').get(id) as any;
+  if (!existing) {
+    res.status(404).json({ error: 'Lead not found' });
+    return;
+  }
+  if (user.role === 'sales_executive' && existing.assigned_to !== user.id) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+
+  const { stage, fields = {} } = req.body || {};
+  if (!PIPELINE_STAGES.includes(stage)) {
+    res.status(400).json({ error: 'Invalid pipeline stage' });
+    return;
+  }
+
+  const merged = { ...existing, ...fields };
+  const settings = getSettings();
+  const missing: string[] = [];
+
+  if (stage === 'Contacted') {
+    const actCnt = (db.prepare('SELECT COUNT(*) as c FROM activities WHERE lead_id = ?').get(id) as { c: number }).c;
+    if (actCnt < 1) {
+      res.status(400).json({ error: 'Cannot move to Contacted without at least one recorded contact activity' });
+      return;
+    }
+  }
+
+  if (stage === 'Qualified') {
+    const rules = settings.qualification_rules || {};
+    const requiredKeys: string[] = rules[merged.visa_category] || rules.Default || [
+      'intended_destination', 'visa_category', 'education_level', 'intended_timeline', 'approx_budget', 'initial_requirement'
+    ];
+    for (const k of requiredKeys) {
+      if (!merged[k] || String(merged[k]).trim() === '') missing.push(k);
+    }
+  }
+
+  if (stage === 'Consultation Booked') {
+    for (const k of ['consultation_date', 'consultation_time', 'assigned_to', 'consultation_type', 'consultation_confirmed']) {
+      if (!merged[k]) missing.push(k);
+    }
+  }
+
+  if (stage === 'Consultation Completed') {
+    for (const k of ['consultation_outcome', 'initial_requirement', 'main_concern', 'recommended_next_step', 'next_follow_up_date']) {
+      if (!merged[k]) missing.push(k);
+    }
+  }
+
+  if (stage === 'Proposal Sent') {
+    for (const k of ['service_offered', 'intended_destination', 'proposal_date', 'quoted_amount', 'next_follow_up_date', 'proposal_status']) {
+      if (!merged[k]) missing.push(k);
+    }
+  }
+
+  if (stage === 'Payment Pending') {
+    for (const k of ['payment_amount', 'payment_status', 'payment_request_date', 'expected_payment_date']) {
+      if (!merged[k]) missing.push(k);
+    }
+  }
+
+  if (stage === 'Won') {
+    if (!merged.service_offered) missing.push('service_offered');
+    if (merged.payment_status !== 'Paid') missing.push('payment_status (must be Paid)');
+    if (!merged.amount_received || Number(merged.amount_received) <= 0) missing.push('amount_received');
+    if (!merged.assigned_to) missing.push('assigned_to');
+    if (!merged.case_handover_status || merged.case_handover_status === 'Not Started') missing.push('case_handover_status');
+    if (!merged.handover_notes) missing.push('handover_notes');
+    if (merged.discount_approval_status === 'Pending') {
+      res.status(400).json({ error: 'Discount exceeds configured limit and requires Manager approval before marking Won' });
+      return;
+    }
+  }
+
+  if (stage === 'Lost') {
+    if (!merged.lost_reason) missing.push('lost_reason');
+    if (merged.lost_reason === 'Other' && !merged.lost_explanation) missing.push('lost_explanation');
+  }
+
+  if (stage === 'Disqualified') {
+    if (!merged.disqualification_reason) missing.push('disqualification_reason');
+  }
+
+  if (stage === 'Follow-Up Later') {
+    for (const k of ['next_follow_up_date', 'delay_reason', 'next_action']) {
+      if (!merged[k]) missing.push(k);
+    }
+  }
+
+  if (missing.length > 0) {
+    res.status(400).json({ error: `Missing required fields for ${stage}: ${missing.join(', ')}`, missing });
+    return;
+  }
+
+  // Apply updates + stage
+  const now = new Date().toISOString();
+  const leadStatus = ['Won', 'Lost', 'Disqualified'].includes(stage) ? 'Closed' : stage === 'Follow-Up Later' ? 'Follow-Up' : 'Active';
+
+  const discountLimit = settings.discount_approval_limit ?? 10;
+  const discountPct = Number(merged.discount_percent) || 0;
+  const discountApprovalStatus =
+    merged.discount_approval_status === 'Approved'
+      ? 'Approved'
+      : discountPct > discountLimit
+      ? 'Pending'
+      : discountPct > 0
+      ? 'Approved'
+      : 'None';
+
+  db.prepare(`
+    UPDATE leads SET
+      pipeline_stage = ?, lead_status = ?,
+      intended_destination = ?, visa_category = ?, education_level = ?, occupation = ?, work_experience = ?,
+      english_test_status = ?, approx_budget = ?, intended_timeline = ?, initial_requirement = ?,
+      consultation_date = ?, consultation_time = ?, consultation_type = ?, consultation_confirmed = ?,
+      consultation_outcome = ?, main_concern = ?, recommended_next_step = ?,
+      service_offered = ?, proposal_date = ?, quoted_amount = ?, discount_percent = ?, discount_approval_status = ?, proposal_status = ?,
+      payment_amount = ?, payment_status = ?, payment_request_date = ?, expected_payment_date = ?, amount_received = ?,
+      case_handover_status = ?, handover_notes = ?,
+      lost_reason = ?, lost_explanation = ?, disqualification_reason = ?,
+      next_follow_up_date = ?, delay_reason = ?, next_action = ?,
+      updated_at = ?
+    WHERE id = ?
+  `).run(
+    stage, leadStatus,
+    merged.intended_destination, merged.visa_category, merged.education_level, merged.occupation, merged.work_experience,
+    merged.english_test_status, merged.approx_budget, merged.intended_timeline, merged.initial_requirement,
+    merged.consultation_date, merged.consultation_time, merged.consultation_type, merged.consultation_confirmed,
+    merged.consultation_outcome, merged.main_concern, merged.recommended_next_step,
+    merged.service_offered, merged.proposal_date, Number(merged.quoted_amount) || 0, discountPct, discountApprovalStatus, merged.proposal_status,
+    Number(merged.payment_amount) || 0, merged.payment_status, merged.payment_request_date, merged.expected_payment_date, Number(merged.amount_received) || 0,
+    merged.case_handover_status, merged.handover_notes,
+    merged.lost_reason, merged.lost_explanation, merged.disqualification_reason,
+    merged.next_follow_up_date, merged.delay_reason, merged.next_action,
+    now, id
+  );
+
+  // Auto-create Case File & Handover Task on Won
+  if (stage === 'Won') {
+    const existingCase = db.prepare('SELECT id FROM cases WHERE lead_id = ?').get(id);
+    if (!existingCase) {
+      const cCount = (db.prepare('SELECT COUNT(*) as c FROM cases').get() as { c: number }).c;
+      const caseCode = `TGA-CS-${2001 + cCount}`;
+      const ownerRow = db.prepare('SELECT role_title FROM users WHERE id = ?').get(merged.assigned_to) as { role_title: string } | undefined;
+      const caseInfo = db.prepare(`
+        INSERT INTO cases (case_code, lead_id, client_name, destination, visa_category, assigned_ops_role, sales_owner_role, process_stage, progress_percent, retainer_value, status, handover_notes, created_at)
+        VALUES (?, ?, ?, ?, ?, 'Operations Manager', ?, 'Getting Started', 15, ?, 'In Progress', ?, ?)
+      `).run(
+        caseCode, id, merged.applicant_name, merged.intended_destination || 'UAE', merged.visa_category || 'Immigration Advisory',
+        ownerRow?.role_title || user.role_title, Number(merged.amount_received) || 0, merged.handover_notes || '', now
+      );
+      db.prepare(`
+        INSERT INTO case_tasks (case_id, title, description, task_type, required, status, priority, assigned_role, due_date)
+        VALUES (?, 'Operations Handover Verification', ?, 'ACTION', 1, 'Open', 'High', 'Operations Manager', ?)
+      `).run(caseInfo.lastInsertRowid, merged.handover_notes || 'Verify client handover & initial documents.', now.slice(0, 10));
+      writeAudit(user, 'CASE_HANDOVER', 'Case', caseCode, `Created Operations case ${caseCode} from Won lead ${existing.lead_code}`);
+    }
+  }
+
+  writeAudit(user, 'STAGE_CHANGE', 'Lead', existing.lead_code, `Moved ${existing.lead_code} from ${existing.pipeline_stage} to ${stage}`);
+  const updated = db.prepare('SELECT l.*, u.role_title as owner_role FROM leads l LEFT JOIN users u ON l.assigned_to = u.id WHERE l.id = ?').get(id);
+  res.json({ lead: updated });
+});
+
+// ---------- REPORTS (Manager & Sales Head / Admin ONLY) ----------
+function filterLeadsForReport(query: any, user: AuthUser) {
+  let leads = user.role === 'sales_manager'
+    ? (db.prepare('SELECT l.*, u.role_title as owner_role FROM leads l LEFT JOIN users u ON l.assigned_to = u.id WHERE l.assigned_team = ?').all(user.team) as any[])
+    : (db.prepare('SELECT l.*, u.role_title as owner_role FROM leads l LEFT JOIN users u ON l.assigned_to = u.id').all() as any[]);
+
+  if (query.dateFrom) leads = leads.filter((l) => l.received_at.slice(0, 10) >= query.dateFrom);
+  if (query.dateTo) leads = leads.filter((l) => l.received_at.slice(0, 10) <= query.dateTo);
+  if (query.team) leads = leads.filter((l) => l.assigned_team === query.team);
+  if (query.counsellorId) leads = leads.filter((l) => String(l.assigned_to) === String(query.counsellorId));
+  if (query.source) leads = leads.filter((l) => l.lead_source === query.source);
+  if (query.campaign) leads = leads.filter((l) => l.campaign_name === query.campaign);
+  if (query.destination) leads = leads.filter((l) => l.intended_destination === query.destination);
+  if (query.visaCategory) leads = leads.filter((l) => l.visa_category === query.visaCategory);
+  if (query.emirate) leads = leads.filter((l) => l.current_emirate === query.emirate);
+  if (query.stage) leads = leads.filter((l) => l.pipeline_stage === query.stage);
+  if (query.quality) leads = leads.filter((l) => l.lead_quality === query.quality);
+  if (query.lostReason) leads = leads.filter((l) => l.lost_reason === query.lostReason);
+
+  return leads;
+}
+
+app.get('/api/reports', authMiddleware, requireRoles('sales_manager', 'sales_head', 'administrator'), (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const leads = filterLeadsForReport(req.query, user);
+  const settings = getSettings();
+
+  const totalLeads = leads.length;
+  const qualifiedLeads = leads.filter((l) => ['Qualified', 'Consultation Booked', 'Consultation Completed', 'Proposal Sent', 'Payment Pending', 'Won'].includes(l.pipeline_stage)).length;
+  const disqualifiedLeads = leads.filter((l) => l.pipeline_stage === 'Disqualified').length;
+  const contactedLeads = leads.filter((l) => l.first_contact_at).length;
+  const consultationsBooked = leads.filter((l) => l.consultation_date).length;
+  const consultationsCompleted = leads.filter((l) => l.consultation_outcome).length;
+  const proposalsSent = leads.filter((l) => l.proposal_date).length;
+  const paymentPendingOrWon = leads.filter((l) => ['Payment Pending', 'Won'].includes(l.pipeline_stage)).length;
+  const wonLeads = leads.filter((l) => l.pipeline_stage === 'Won').length;
+  const lostLeads = leads.filter((l) => l.pipeline_stage === 'Lost');
+
+  const execs = user.role === 'sales_manager'
+    ? (db.prepare("SELECT * FROM users WHERE role = 'sales_executive' AND team = ?").all(user.team) as any[])
+    : (db.prepare("SELECT * FROM users WHERE role = 'sales_executive'").all() as any[]);
+
+  const counsellorActivity = execs.map((e) => {
+    const eLeads = leads.filter((l) => l.assigned_to === e.id);
+    const eActs = db.prepare('SELECT * FROM activities WHERE user_id = ?').all(e.id) as any[];
+    const score = computeCounsellorScore(e.id, settings);
+    const remarks = db.prepare('SELECT remark, created_at FROM manager_remarks WHERE target_user_id = ? ORDER BY created_at DESC LIMIT 2').all(e.id);
+    return {
+      id: e.id,
+      role_title: e.role_title,
+      team: e.team,
+      assignedLeads: eLeads.length,
+      contactedLeads: eLeads.filter((l) => l.first_contact_at).length,
+      contactAttempts: eActs.length,
+      consultationsBooked: eLeads.filter((l) => l.consultation_date).length,
+      consultationsCompleted: eLeads.filter((l) => l.consultation_outcome).length,
+      proposalsSent: eLeads.filter((l) => l.proposal_date).length,
+      followUpsCompleted: eActs.filter((a) => a.activity_type === 'Follow-Up').length,
+      overdueFollowUps: score.metrics.overdueFollowUps,
+      wonLeads: eLeads.filter((l) => l.pipeline_stage === 'Won').length,
+      lostLeads: eLeads.filter((l) => l.pipeline_stage === 'Lost').length,
+      score: score.totalScore,
+      breakdown: score.breakdown,
+      remarks,
+    };
+  });
+
+  res.json({
+    leadQualityReport: {
+      totalLeads,
+      qualifiedLeads,
+      disqualifiedLeads,
+      qualificationRate: totalLeads ? Math.round((qualifiedLeads / totalLeads) * 100) : 0,
+    },
+    conversionFunnel: [
+      { step: 'Total Leads', count: totalLeads },
+      { step: 'Contacted', count: contactedLeads },
+      { step: 'Qualified', count: qualifiedLeads },
+      { step: 'Consultation', count: consultationsBooked },
+      { step: 'Proposal', count: proposalsSent },
+      { step: 'Payment', count: paymentPendingOrWon },
+      { step: 'Won', count: wonLeads },
+    ],
+    lostLeadReport: LOST_REASONS.map((r) => ({
+      reason: r,
+      count: lostLeads.filter((l) => l.lost_reason === r).length,
+    })).filter((x) => x.count > 0),
+    counsellorActivity,
+  });
+});
+
+app.post('/api/remarks', authMiddleware, requireRoles('sales_manager', 'sales_head', 'administrator'), (req: AuthedRequest, res: Response) => {
+  const { target_user_id, remark, score_adjustment } = req.body || {};
+  if (!target_user_id || !remark) {
+    res.status(400).json({ error: 'Target user and remark are required' });
+    return;
+  }
+  db.prepare('INSERT INTO manager_remarks (target_user_id, author_user_id, remark, score_adjustment, created_at) VALUES (?, ?, ?, ?, ?)')
+    .run(Number(target_user_id), req.user!.id, remark, Number(score_adjustment) || 0, new Date().toISOString());
+  writeAudit(req.user!, 'SCORE_REMARK_ADDED', 'User', target_user_id, `Added management remark & score adjustment (${score_adjustment || 0})`);
+  res.status(201).json({ ok: true });
+});
+
+// ---------- CASES, TMS, DOCUMENTS, AGREEMENTS ----------
+app.get('/api/cases', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const cases = db.prepare('SELECT * FROM cases ORDER BY created_at DESC').all() as any[];
+  const tasks = db.prepare('SELECT * FROM case_tasks').all() as any[];
+  const docs = db.prepare('SELECT * FROM documents WHERE archived = 0').all() as any[];
+  res.json({
+    cases: cases.map((c) => {
+      const cDocs = docs.filter((d) => d.case_id === c.id);
+      const cTasks = tasks.filter((t) => t.case_id === c.id);
+      const missingMandatory = cTasks.filter((t) => t.task_type === 'DOCUMENT' && t.required && t.status !== 'Completed').length;
+      return { ...c, tasks: cTasks, documents: cDocs, missingMandatoryCount: missingMandatory };
+    }),
+  });
+});
+
+app.patch('/api/case-tasks/:id', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const id = Number(req.params.id);
+  const { status } = req.body || {};
+  const completedAt = status === 'Completed' ? new Date().toISOString() : null;
+  db.prepare('UPDATE case_tasks SET status = ?, completed_at = ? WHERE id = ?').run(status, completedAt, id);
+  writeAudit(req.user!, 'TASK_STATUS_CHANGE', 'CaseTask', id, `Updated task #${id} status to ${status}`);
+  res.json({ ok: true });
+});
+
+app.get('/api/documents', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const includeArchived = req.query.archived === '1';
+  const docs = includeArchived
+    ? db.prepare('SELECT * FROM documents ORDER BY uploaded_at DESC').all()
+    : db.prepare('SELECT * FROM documents WHERE archived = 0 ORDER BY uploaded_at DESC').all();
+  res.json({ documents: docs });
+});
+
+app.post('/api/documents', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const { case_id, lead_id, doc_name, doc_category, file_name, file_size, mandatory, expiry_date } = req.body || {};
+  if (!doc_name || !file_name) {
+    res.status(400).json({ error: 'Document name and file name are required' });
+    return;
+  }
+  const info = db.prepare(`
+    INSERT INTO documents (case_id, lead_id, doc_name, doc_category, file_name, file_size, uploaded_by_role, uploaded_at, mandatory, verified, archived, expiry_date)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+  `).run(
+    case_id || null,
+    lead_id || null,
+    doc_name,
+    doc_category || 'General',
+    file_name,
+    file_size || '640 KB',
+    req.user!.role_title,
+    new Date().toISOString(),
+    mandatory ? 1 : 0,
+    expiry_date || null
+  );
+  writeAudit(req.user!, 'DOCUMENT_UPLOADED', 'Document', info.lastInsertRowid as number, `Uploaded ${doc_name} (${file_name})`);
+  res.status(201).json({ ok: true, id: info.lastInsertRowid });
+});
+
+app.patch('/api/documents/:id', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const id = Number(req.params.id);
+  const { verified, archived } = req.body || {};
+  if (typeof verified === 'boolean') {
+    db.prepare('UPDATE documents SET verified = ? WHERE id = ?').run(verified ? 1 : 0, id);
+  }
+  if (typeof archived === 'boolean') {
+    db.prepare('UPDATE documents SET archived = ? WHERE id = ?').run(archived ? 1 : 0, id);
+  }
+  writeAudit(req.user!, 'DOCUMENT_UPDATED', 'Document', id, `Updated document #${id}`);
+  res.json({ ok: true });
+});
+
+app.get('/api/agreements', authMiddleware, (_req: AuthedRequest, res: Response) => {
+  const agreements = db.prepare('SELECT * FROM agreements ORDER BY created_at DESC').all();
+  res.json({ agreements });
+});
+
+app.post('/api/agreements', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const { case_id, lead_id, template_name, country, language, client_name, service_opted, retainer_amount } = req.body || {};
+  if (!client_name || !service_opted) {
+    res.status(400).json({ error: 'Client name and service opted are required' });
+    return;
+  }
+  const html = `<h3>THE GLOBAL AXIS (TGA) — ${template_name || 'CONTRACT OF ENGAGEMENT'}</h3>
+    <p><strong>Country:</strong> ${country || 'UAE'} | <strong>Language:</strong> ${language || 'English'}</p>
+    <p><strong>Client:</strong> ${client_name} | <strong>Service:</strong> ${service_opted}</p>
+    <p><strong>Retainer Fee:</strong> AED ${Number(retainer_amount || 0).toLocaleString()}</p>
+    <p>Prepared by: ${req.user!.role_title} on ${new Date().toISOString().slice(0, 10)}</p>`;
+  const info = db.prepare(`
+    INSERT INTO agreements (case_id, lead_id, template_name, country, language, client_name, service_opted, retainer_amount, generated_by_role, status, content_html, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Draft', ?, ?)
+  `).run(
+    case_id || null,
+    lead_id || null,
+    template_name || `${country || 'UAE'} Retainer Agreement`,
+    country || 'UAE',
+    language || 'English',
+    client_name,
+    service_opted,
+    Number(retainer_amount) || 0,
+    req.user!.role_title,
+    html,
+    new Date().toISOString()
+  );
+  writeAudit(req.user!, 'AGREEMENT_GENERATED', 'Agreement', info.lastInsertRowid as number, `Generated agreement for ${client_name}`);
+  res.status(201).json({ ok: true, id: info.lastInsertRowid });
+});
+
+// ---------- HRMS ----------
+app.get('/api/hrms', authMiddleware, (_req: AuthedRequest, res: Response) => {
+  const attendance = db.prepare('SELECT * FROM hrms_attendance ORDER BY id DESC').all();
+  const leaves = db.prepare('SELECT * FROM hrms_leaves ORDER BY id DESC').all();
+  const holidays = db.prepare('SELECT * FROM hrms_holidays ORDER BY holiday_date ASC').all();
+  const recruitment = db.prepare('SELECT * FROM hr_recruitment').all();
+  const training = db.prepare('SELECT * FROM hr_training').all();
+  res.json({ attendance, leaves, holidays, recruitment, training });
+});
+
+// ---------- APPOINTMENTS ----------
+app.get('/api/appointments', authMiddleware, (_req: AuthedRequest, res: Response) => {
+  const appointments = db.prepare('SELECT * FROM appointments ORDER BY appt_date ASC, appt_time ASC').all();
+  res.json({ appointments });
+});
+
+app.post('/api/appointments', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const { applicant_name, phone, appointment_type, assigned_role, appt_date, appt_time, notes } = req.body || {};
+  if (!applicant_name || !phone || !appt_date) {
+    res.status(400).json({ error: 'Applicant name, phone, and date are required' });
+    return;
+  }
+  const info = db.prepare('INSERT INTO appointments (applicant_name, phone, appointment_type, assigned_role, appt_date, appt_time, status, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(applicant_name, phone, appointment_type || 'Office Consultation', assigned_role || 'Senior Counsellor / Immigration Consultant', appt_date, appt_time || '11:00', 'Scheduled', notes || '');
+  writeAudit(req.user!, 'APPOINTMENT_BOOKED', 'Appointment', info.lastInsertRowid as number, `Booked ${appointment_type || 'Consultation'} for ${applicant_name}`);
+  res.status(201).json({ ok: true, id: info.lastInsertRowid });
+});
+
+// ---------- MARKETING ----------
+app.get('/api/marketing/campaigns', authMiddleware, (_req: AuthedRequest, res: Response) => {
+  const campaigns = db.prepare('SELECT * FROM marketing_campaigns ORDER BY id DESC').all();
+  const leads = db.prepare('SELECT lead_source, intended_destination FROM leads').all();
+  res.json({ campaigns, leads });
+});
+
+app.post('/api/marketing/campaigns', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const { name, channel, destination, budget, start_date } = req.body || {};
+  if (!name || !channel) {
+    res.status(400).json({ error: 'Campaign name and channel are required' });
+    return;
+  }
+  const cnt = (db.prepare('SELECT COUNT(*) as c FROM marketing_campaigns').get() as { c: number }).c;
+  const code = `CMP-2026-0${cnt + 10}`;
+  const info = db.prepare('INSERT INTO marketing_campaigns (campaign_code, name, channel, destination, inquiries, qualified_rate, spend, budget, cpl, status, start_date) VALUES (?, ?, ?, ?, 0, 0, 0, ?, 0, ?, ?)')
+    .run(code, name, channel, destination || 'Global', Number(budget) || 10000, 'ACTIVE', start_date || new Date().toISOString().slice(0, 10));
+  writeAudit(req.user!, 'CAMPAIGN_LAUNCHED', 'Campaign', code, `Launched campaign ${name} on ${channel}`);
+  res.status(201).json({ ok: true, id: info.lastInsertRowid });
+});
+
+// ---------- FINANCE ----------
+app.get('/api/finance', authMiddleware, (_req: AuthedRequest, res: Response) => {
+  const invoices = db.prepare('SELECT * FROM invoices ORDER BY id DESC').all();
+  res.json({ invoices });
+});
+
+app.post('/api/finance/invoices', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const { client_name, service_name, professional_fee, disbursements, due_date } = req.body || {};
+  if (!client_name || !service_name) {
+    res.status(400).json({ error: 'Client name and service are required' });
+    return;
+  }
+  const prof = Number(professional_fee) || 0;
+  const vat = Math.round(prof * 0.05 * 100) / 100;
+  const disb = Number(disbursements) || 0;
+  const total = Math.round((prof + vat + disb) * 100) / 100;
+  const cnt = (db.prepare('SELECT COUNT(*) as c FROM invoices').get() as { c: number }).c;
+  const invNo = `INV-2026-00${cnt + 1}`;
+  const info = db.prepare('INSERT INTO invoices (invoice_no, client_name, service_name, professional_fee, vat_amount, disbursements, total_amount, paid_amount, due_date, status) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)')
+    .run(invNo, client_name, service_name, prof, vat, disb, total, due_date || new Date().toISOString().slice(0, 10), 'Pending');
+  writeAudit(req.user!, 'INVOICE_GENERATED', 'Invoice', invNo, `Generated invoice ${invNo} for ${client_name} (AED ${total})`);
+  res.status(201).json({ ok: true, id: info.lastInsertRowid });
+});
+
+// ---------- COMPLIANCE ----------
+app.get('/api/compliance', authMiddleware, (_req: AuthedRequest, res: Response) => {
+  const items = db.prepare('SELECT * FROM compliance_items ORDER BY id DESC').all();
+  res.json({ items });
+});
+
+// ---------- PASSPORT CUSTODY ----------
+app.get('/api/custody', authMiddleware, (_req: AuthedRequest, res: Response) => {
+  const custody = db.prepare('SELECT * FROM passport_custody ORDER BY id DESC').all();
+  res.json({ custody });
+});
+
+app.post('/api/custody', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const { client_name, passport_number, safe_location } = req.body || {};
+  if (!client_name || !passport_number) {
+    res.status(400).json({ error: 'Client name and passport number required' });
+    return;
+  }
+  const cnt = (db.prepare('SELECT COUNT(*) as c FROM passport_custody').get() as { c: number }).c;
+  const barcode = `TGA-PASS-${10421 + cnt}`;
+  db.prepare('INSERT INTO passport_custody (barcode, client_name, passport_number, safe_location, status, custodian_role, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(barcode, client_name, passport_number, safe_location || 'Safe-01 / Shelf-A / Slot-01', 'in_safe', req.user!.role_title, new Date().toISOString().slice(0, 10));
+  writeAudit(req.user!, 'PASSPORT_RECEIVED', 'PassportCustody', barcode, `Checked in passport ${barcode} for ${client_name}`);
+  res.status(201).json({ ok: true, barcode });
+});
+
+app.patch('/api/custody/:id', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const id = Number(req.params.id);
+  const { status } = req.body || {};
+  db.prepare('UPDATE passport_custody SET status = ?, custodian_role = ?, updated_at = ? WHERE id = ?')
+    .run(status, req.user!.role_title, new Date().toISOString().slice(0, 10), id);
+  writeAudit(req.user!, 'PASSPORT_CUSTODY_CHANGE', 'PassportCustody', id, `Updated passport #${id} custody to ${status}`);
+  res.json({ ok: true });
+});
+
+// ---------- ESCROW & ESCALATIONS ----------
+app.get('/api/escrow', authMiddleware, (_req: AuthedRequest, res: Response) => {
+  const ledger = db.prepare('SELECT * FROM escrow_ledger ORDER BY id DESC').all();
+  res.json({ ledger });
+});
+
+app.get('/api/escalations', authMiddleware, (_req: AuthedRequest, res: Response) => {
+  const escalations = db.prepare('SELECT * FROM escalations ORDER BY id DESC').all();
+  res.json({ escalations });
+});
+
+app.post('/api/escalations', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const { entity_ref, title, severity, notes } = req.body || {};
+  if (!title || !notes) {
+    res.status(400).json({ error: 'Title and notes are required' });
+    return;
+  }
+  const cnt = (db.prepare('SELECT COUNT(*) as c FROM escalations').get() as { c: number }).c;
+  const code = `ESC-${101 + cnt}`;
+  db.prepare('INSERT INTO escalations (ticket_code, entity_ref, title, severity, owner_role, status, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(code, entity_ref || 'GENERAL', title, severity || 'High', req.user!.role_title, 'Open', notes, new Date().toISOString().slice(0, 10));
+  writeAudit(req.user!, 'ESCALATION_LOGGED', 'Escalation', code, `Logged escalation ${code}: ${title}`);
+  res.status(201).json({ ok: true, ticket_code: code });
+});
+
+app.post('/api/hrms/leaves', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const { leave_type, start_date, end_date, reason } = req.body || {};
+  db.prepare('INSERT INTO hrms_leaves (user_id, role_title, leave_type, start_date, end_date, reason, status) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(req.user!.id, req.user!.role_title, leave_type || 'Annual Leave', start_date, end_date, reason || '', 'Pending');
+  res.status(201).json({ ok: true });
+});
+
+// ---------- ALERTS, SEARCH, AUDIT, SETTINGS ----------
+app.get('/api/alerts', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const today = new Date().toISOString().slice(0, 10);
+  const settings = getSettings();
+  const slaMins = settings.first_contact_sla_minutes || 30;
+  const leads = user.role === 'sales_executive'
+    ? (db.prepare('SELECT * FROM leads WHERE assigned_to = ?').all(user.id) as any[])
+    : user.role === 'sales_manager'
+    ? (db.prepare('SELECT * FROM leads WHERE assigned_team = ?').all(user.team) as any[])
+    : (db.prepare('SELECT * FROM leads').all() as any[]);
+
+  const alerts: { id: string; severity: 'critical' | 'warning' | 'info'; title: string; detail: string; leadId?: number }[] = [];
+
+  for (const l of leads) {
+    if (!l.first_contact_at && l.assigned_at) {
+      const mins = (Date.now() - new Date(l.assigned_at).getTime()) / 60000;
+      if (mins > slaMins) {
+        alerts.push({ id: `sla-${l.id}`, severity: 'critical', title: `First-contact SLA overdue: ${l.lead_code}`, detail: `${l.applicant_name} (${l.lead_source}) waiting ${Math.round(mins)}m`, leadId: l.id });
+      }
+    }
+    if (l.next_follow_up_date && l.next_follow_up_date < today && !['Won', 'Lost', 'Disqualified'].includes(l.pipeline_stage)) {
+      alerts.push({ id: `fu-od-${l.id}`, severity: 'critical', title: `Follow-up overdue: ${l.lead_code}`, detail: `${l.applicant_name} — ${l.next_action || 'Follow-up required'}`, leadId: l.id });
+    } else if (l.next_follow_up_date === today && !['Won', 'Lost', 'Disqualified'].includes(l.pipeline_stage)) {
+      alerts.push({ id: `fu-td-${l.id}`, severity: 'warning', title: `Follow-up due today: ${l.lead_code}`, detail: `${l.applicant_name} — ${l.next_action || 'Scheduled follow-up'}`, leadId: l.id });
+    }
+    if (l.discount_approval_status === 'Pending' && user.role !== 'sales_executive') {
+      alerts.push({ id: `disc-${l.id}`, severity: 'warning', title: `Discount approval needed: ${l.lead_code}`, detail: `${l.discount_percent}% requested on ${l.service_offered || l.visa_category}`, leadId: l.id });
+    }
+    if (l.pipeline_stage === 'Payment Pending') {
+      alerts.push({ id: `pay-${l.id}`, severity: 'info', title: `Payment pending: ${l.lead_code}`, detail: `${l.applicant_name} — AED ${Number(l.payment_amount || 0).toLocaleString()}`, leadId: l.id });
+    }
+  }
+
+  res.json({ alerts: alerts.slice(0, 20) });
+});
+
+app.get('/api/search', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const q = String(req.query.q || '').trim().toLowerCase();
+  if (!q) {
+    res.json({ leads: [], cases: [] });
+    return;
+  }
+  const user = req.user!;
+  const like = `%${q}%`;
+  const leads = user.role === 'sales_executive'
+    ? db.prepare('SELECT id, lead_code, applicant_name, email, phone, pipeline_stage, intended_destination FROM leads WHERE assigned_to = ? AND (LOWER(applicant_name) LIKE ? OR LOWER(email) LIKE ? OR LOWER(lead_code) LIKE ? OR LOWER(intended_destination) LIKE ?) LIMIT 8').all(user.id, like, like, like, like)
+    : db.prepare('SELECT id, lead_code, applicant_name, email, phone, pipeline_stage, intended_destination FROM leads WHERE LOWER(applicant_name) LIKE ? OR LOWER(email) LIKE ? OR LOWER(lead_code) LIKE ? OR LOWER(intended_destination) LIKE ? LIMIT 8').all(like, like, like, like);
+  const cases = user.role === 'sales_executive'
+    ? []
+    : db.prepare('SELECT id, case_code, client_name, destination, visa_category, status FROM cases WHERE LOWER(client_name) LIKE ? OR LOWER(case_code) LIKE ? OR LOWER(destination) LIKE ? LIMIT 6').all(like, like, like);
+  res.json({ leads, cases });
+});
+
+app.get('/api/audit-logs', authMiddleware, requireRoles('sales_manager', 'sales_head', 'administrator', 'operations_manager', 'compliance_officer'), (_req: AuthedRequest, res: Response) => {
+  const logs = db.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 100').all();
+  res.json({ logs });
+});
+
+app.get('/api/settings', authMiddleware, (_req: AuthedRequest, res: Response) => {
+  res.json({ settings: getSettings() });
+});
+
+app.put('/api/settings', authMiddleware, requireRoles('sales_head', 'administrator'), (req: AuthedRequest, res: Response) => {
+  const merged = { ...getSettings(), ...(req.body || {}) };
+  db.prepare("UPDATE crm_settings SET value_json = ? WHERE key = 'config'").run(JSON.stringify(merged));
+  writeAudit(req.user!, 'SETTINGS_UPDATED', 'Settings', 'config', 'Updated global CRM scoring weights / SLA / rules');
+  res.json({ settings: merged });
+});
+
+// Serve built static frontend in production if dist/ exists
+const distDir = path.join(process.cwd(), 'dist');
+if (fs.existsSync(distDir)) {
+  app.use(express.static(distDir));
+  app.get('/{*splat}', (_req, res) => {
+    res.sendFile(path.join(distDir, 'index.html'));
+  });
+}
+
+const PORT = Number(process.env.PORT) || 3001;
+if (process.env.NODE_ENV !== 'test') {
+  app.listen(PORT, () => {
+    console.log(`TGA CRM API server running on http://localhost:${PORT}`);
+  });
+}

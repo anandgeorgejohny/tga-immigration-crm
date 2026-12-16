@@ -1,0 +1,560 @@
+import React, { useEffect, useState } from 'react';
+import {
+  LayoutDashboard, Users, Columns3, Calculator, Briefcase, FileText,
+  FileSignature, BarChart3, History, CalendarCheck, Settings, Search,
+  Bell, LogOut, ChevronDown, ChevronRight, Globe, Menu, X, Calendar,
+  Megaphone, DollarSign, ShieldAlert, Link2, Send, BookOpen
+} from 'lucide-react';
+import { apiFetch, getToken, setToken, User } from './api';
+import { LoginPage } from './components/LoginPage';
+import { DashboardView } from './components/DashboardView';
+import { LeadsPipelineView } from './components/LeadsPipelineView';
+import { LeadRecordModal } from './components/LeadRecordModal';
+import { OperationsView } from './components/OperationsView';
+import { ReportsScoringView } from './components/ReportsScoringView';
+import {
+  PointsCalculatorView,
+  HrmsView,
+  AuditHistoryView,
+  SettingsView,
+} from './components/GovernanceAndToolsView';
+import {
+  AppointmentsView,
+  MarketingHubView,
+  FinanceView,
+  ComplianceView,
+  PassportCustodyView,
+  EscalationDeskView,
+} from './components/DepartmentModulesView';
+import { QuickAccessDock } from './components/QuickAccessDock';
+
+export function App() {
+  const [user, setUser] = useState<User | null>(null);
+  const [checkingAuth, setCheckingAuth] = useState(true);
+  const [activeTab, setActiveTab] = useState('dashboard');
+  const [selectedLeadId, setSelectedLeadId] = useState<number | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+
+  // Collapsible sidebar groups
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
+    sales: true,
+    marketing: true,
+    ops: true,
+    finance: true,
+    compliance: true,
+    analytics: true,
+    system: true,
+  });
+  const [auditFeedOpen, setAuditFeedOpen] = useState(false);
+
+  // Alerts & Search
+  const [alerts, setAlerts] = useState<any[]>([]);
+  const [alertsOpen, setAlertsOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<{ leads: any[]; cases: any[] }>({ leads: [], cases: [] });
+
+  useEffect(() => {
+    const token = getToken();
+    if (!token) {
+      setCheckingAuth(false);
+      return;
+    }
+    apiFetch<{ user: User }>('/api/auth/me')
+      .then((res) => setUser(res.user))
+      .catch(() => setToken(null))
+      .finally(() => setCheckingAuth(false));
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    apiFetch<{ alerts: any[] }>('/api/alerts')
+      .then((r) => setAlerts(r.alerts || []))
+      .catch(() => {});
+  }, [user, refreshKey]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen((v) => !v);
+      }
+      if (e.key === 'Escape') {
+        setSearchOpen(false);
+        setAlertsOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    if (!searchQuery.trim() || !user) {
+      setSearchResults({ leads: [], cases: [] });
+      return;
+    }
+    const t = setTimeout(() => {
+      apiFetch(`/api/search?q=${encodeURIComponent(searchQuery)}`).then(setSearchResults).catch(() => {});
+    }, 180);
+    return () => clearTimeout(t);
+  }, [searchQuery, user]);
+
+  const handleLogout = async () => {
+    await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    setToken(null);
+    setUser(null);
+    setActiveTab('dashboard');
+  };
+
+  if (checkingAuth) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#0f172a] text-white text-sm font-medium">
+        Loading TGA CRM...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <LoginPage onLogin={(u) => { setUser(u); setActiveTab('dashboard'); }} />;
+  }
+
+  const isExec = user.role === 'sales_executive';
+  const isOps = ['operations_manager', 'documentation_officer', 'case_officer'].includes(user.role);
+  const canViewSales = ['sales_executive', 'sales_manager', 'sales_head', 'administrator', 'reception', 'telecaller', 'senior_counsellor'].includes(user.role);
+  const canViewMarketing = ['marketing', 'sales_manager', 'sales_head', 'administrator'].includes(user.role);
+  const canViewOps = ['operations_manager', 'documentation_officer', 'case_officer', 'sales_head', 'administrator', 'senior_counsellor'].includes(user.role);
+  const canViewFinance = ['finance', 'sales_head', 'administrator', 'operations_manager'].includes(user.role);
+  const canViewCompliance = ['compliance_officer', 'operations_manager', 'sales_head', 'administrator'].includes(user.role);
+  const canViewReports = ['sales_manager', 'sales_head', 'administrator'].includes(user.role);
+  const canViewAudit = ['sales_manager', 'sales_head', 'administrator', 'operations_manager', 'compliance_officer'].includes(user.role);
+  const canViewSettings = ['sales_head', 'administrator'].includes(user.role);
+
+  const toggleGroup = (g: string) => setOpenGroups((prev) => ({ ...prev, [g]: !prev[g] }));
+
+  const tabTitles: Record<string, string> = {
+    dashboard: isExec ? 'Personal Sales Desk' : isOps ? 'Operations Console' : `${user.role_title}`,
+    leads: 'Leads Directory',
+    pipeline: 'Pipeline Kanban',
+    calculator: 'Points & Eligibility Calculator',
+    appointments: 'Appointments & Calendar',
+    'marketing-hub': 'Marketing Hub',
+    campaigns: 'Campaigns & Ads',
+    broadcasts: 'WhatsApp & Email Broadcasts',
+    collaterals: 'Success Stories & Collaterals',
+    utms: 'Lead Inflow & UTMs',
+    cases: 'Clients & Cases (TMS)',
+    documents: 'Document Vault',
+    agreements: 'Agreements & E-Sign',
+    custody: 'Physical Passport Safe Custody',
+    escalations: 'Escalation Desk',
+    finance: 'Finance & UAE VAT Invoices',
+    compliance: 'Compliance, Licenses & AML',
+    reports: 'Reports & Scoring',
+    audit: 'Audit History',
+    hrms: 'HRMS, Recruitment & Attendance',
+    settings: 'CRM Settings',
+  };
+
+  return (
+    <div className="min-h-screen flex bg-[#f5f6fa] text-slate-900">
+      {/* Mobile overlay */}
+      {sidebarOpen && (
+        <div onClick={() => setSidebarOpen(false)} className="fixed inset-0 z-30 bg-slate-950/50 lg:hidden" />
+      )}
+
+      {/* Dark Navy Sidebar matching screencapture-10-255-254-84-8000 */}
+      <aside
+        className={`fixed lg:static inset-y-0 left-0 z-40 w-64 bg-[#0f172a] text-slate-300 flex flex-col shrink-0 transition-transform duration-200 ${
+          sidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
+        }`}
+      >
+        {/* Brand */}
+        <div className="h-16 px-5 flex items-center justify-between border-b border-white/10">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-amber-400 to-amber-600 flex items-center justify-center text-slate-950 font-extrabold text-sm shadow">
+              <Globe className="w-4 h-4" />
+            </div>
+            <div>
+              <div className="text-sm font-bold text-white leading-tight">The Global Axis</div>
+              <div className="text-[10px] text-amber-400 font-semibold tracking-wider uppercase">TGA Immigration CRM</div>
+            </div>
+          </div>
+          <button onClick={() => setSidebarOpen(false)} className="lg:hidden text-slate-400 hover:text-white">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Navigation */}
+        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-4 text-xs">
+          <NavItem
+            active={activeTab === 'dashboard'}
+            icon={<LayoutDashboard className="w-4 h-4" />}
+            label="Dashboard"
+            onClick={() => { setActiveTab('dashboard'); setSidebarOpen(false); }}
+          />
+
+          {/* VISA SALES & INGESTION */}
+          {canViewSales && (
+            <div>
+              <GroupHeader label="VISA SALES & INGESTION" open={openGroups.sales} onClick={() => toggleGroup('sales')} />
+              {openGroups.sales && (
+                <div className="space-y-1 mt-1">
+                  <NavItem active={activeTab === 'leads'} icon={<Users className="w-4 h-4" />} label="Leads" onClick={() => { setActiveTab('leads'); setSidebarOpen(false); }} />
+                  <NavItem active={activeTab === 'pipeline'} icon={<Columns3 className="w-4 h-4" />} label="Pipeline Kanban" onClick={() => { setActiveTab('pipeline'); setSidebarOpen(false); }} />
+                  <NavItem active={activeTab === 'calculator'} icon={<Calculator className="w-4 h-4" />} label="Points Calculator" onClick={() => { setActiveTab('calculator'); setSidebarOpen(false); }} />
+                  <NavItem active={activeTab === 'appointments'} icon={<Calendar className="w-4 h-4" />} label="Appointments" onClick={() => { setActiveTab('appointments'); setSidebarOpen(false); }} />
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* MARKETING & GROWTH */}
+          {canViewMarketing && (
+            <div>
+              <GroupHeader label="MARKETING & GROWTH" open={openGroups.marketing} onClick={() => toggleGroup('marketing')} />
+              {openGroups.marketing && (
+                <div className="space-y-1 mt-1">
+                  <NavItem active={activeTab === 'marketing-hub'} icon={<Megaphone className="w-4 h-4" />} label="Marketing Hub" onClick={() => { setActiveTab('marketing-hub'); setSidebarOpen(false); }} />
+                  <NavItem active={activeTab === 'campaigns'} icon={<BarChart3 className="w-4 h-4" />} label="Campaigns & Ads" onClick={() => { setActiveTab('campaigns'); setSidebarOpen(false); }} />
+                  <NavItem active={activeTab === 'broadcasts'} icon={<Send className="w-4 h-4" />} label="Broadcasts" onClick={() => { setActiveTab('broadcasts'); setSidebarOpen(false); }} />
+                  <NavItem active={activeTab === 'collaterals'} icon={<BookOpen className="w-4 h-4" />} label="Collaterals & Guides" onClick={() => { setActiveTab('collaterals'); setSidebarOpen(false); }} />
+                  <NavItem active={activeTab === 'utms'} icon={<Link2 className="w-4 h-4" />} label="Lead Inflow & UTMs" onClick={() => { setActiveTab('utms'); setSidebarOpen(false); }} />
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* MIGRATION OPERATIONS */}
+          {canViewOps && (
+            <div>
+              <GroupHeader label="MIGRATION OPERATIONS" open={openGroups.ops} onClick={() => toggleGroup('ops')} />
+              {openGroups.ops && (
+                <div className="space-y-1 mt-1">
+                  <NavItem active={activeTab === 'cases'} icon={<Briefcase className="w-4 h-4" />} label="Clients & Cases (TMS)" onClick={() => { setActiveTab('cases'); setSidebarOpen(false); }} />
+                  <NavItem active={activeTab === 'documents'} icon={<FileText className="w-4 h-4" />} label="Document Vault" onClick={() => { setActiveTab('documents'); setSidebarOpen(false); }} />
+                  <NavItem active={activeTab === 'agreements'} icon={<FileSignature className="w-4 h-4" />} label="Agreements" onClick={() => { setActiveTab('agreements'); setSidebarOpen(false); }} />
+                  <NavItem active={activeTab === 'custody'} icon={<ShieldAlert className="w-4 h-4" />} label="Passport Safe Custody" onClick={() => { setActiveTab('custody'); setSidebarOpen(false); }} />
+                  <NavItem active={activeTab === 'escalations'} icon={<ShieldAlert className="w-4 h-4" />} label="Escalation Desk" onClick={() => { setActiveTab('escalations'); setSidebarOpen(false); }} />
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* FINANCE & INVOICES */}
+          {canViewFinance && (
+            <div>
+              <GroupHeader label="FINANCE & INVOICES" open={openGroups.finance} onClick={() => toggleGroup('finance')} />
+              {openGroups.finance && (
+                <div className="space-y-1 mt-1">
+                  <NavItem active={activeTab === 'finance'} icon={<DollarSign className="w-4 h-4" />} label="Finance & VAT Invoices" onClick={() => { setActiveTab('finance'); setSidebarOpen(false); }} />
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* COMPLIANCE & LEGAL */}
+          {canViewCompliance && (
+            <div>
+              <GroupHeader label="COMPLIANCE & LEGAL" open={openGroups.compliance} onClick={() => toggleGroup('compliance')} />
+              {openGroups.compliance && (
+                <div className="space-y-1 mt-1">
+                  <NavItem active={activeTab === 'compliance'} icon={<ShieldAlert className="w-4 h-4" />} label="Licenses, AML & PDPL" onClick={() => { setActiveTab('compliance'); setSidebarOpen(false); }} />
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ANALYTICS & GOVERNANCE */}
+          {(canViewReports || canViewAudit) && (
+            <div>
+              <GroupHeader label="ANALYTICS & AUDIT" open={openGroups.analytics} onClick={() => toggleGroup('analytics')} />
+              {openGroups.analytics && (
+                <div className="space-y-1 mt-1">
+                  {canViewReports && (
+                    <NavItem active={activeTab === 'reports'} icon={<BarChart3 className="w-4 h-4" />} label="Reports & Scoring" onClick={() => { setActiveTab('reports'); setSidebarOpen(false); }} />
+                  )}
+                  {canViewAudit && (
+                    <NavItem active={activeTab === 'audit'} icon={<History className="w-4 h-4" />} label="Audit History" onClick={() => { setActiveTab('audit'); setSidebarOpen(false); }} />
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* WORKFORCE & SYSTEM */}
+          <div>
+            <GroupHeader label="WORKFORCE & SYSTEM" open={openGroups.system} onClick={() => toggleGroup('system')} />
+            {openGroups.system && (
+              <div className="space-y-1 mt-1">
+                <NavItem active={activeTab === 'hrms'} icon={<CalendarCheck className="w-4 h-4" />} label="HRMS & Attendance" onClick={() => { setActiveTab('hrms'); setSidebarOpen(false); }} />
+                {canViewSettings && (
+                  <NavItem active={activeTab === 'settings'} icon={<Settings className="w-4 h-4" />} label="CRM Settings" onClick={() => { setActiveTab('settings'); setSidebarOpen(false); }} />
+                )}
+              </div>
+            )}
+          </div>
+        </nav>
+
+        {/* Bottom Role Card (No personal names!) */}
+        <div className="p-3 border-t border-white/10 bg-slate-950/40">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-full bg-amber-500 text-slate-950 font-bold text-xs flex items-center justify-center shrink-0">
+                {user.avatar_code}
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-white truncate">{user.role_title}</div>
+                <div className="text-[10px] text-slate-400 truncate">{user.team} • {user.branch}</div>
+              </div>
+            </div>
+            <button
+              onClick={handleLogout}
+              title="Sign Out"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 shrink-0"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Top Bar */}
+        <header className="h-16 bg-white border-b border-slate-200/80 px-4 sm:px-6 flex items-center justify-between gap-4 sticky top-0 z-20">
+          <div className="flex items-center gap-3">
+            <button onClick={() => setSidebarOpen(true)} className="lg:hidden p-1.5 rounded-lg hover:bg-slate-100">
+              <Menu className="w-5 h-5 text-slate-700" />
+            </button>
+            <div className="hidden sm:inline-flex items-center gap-1.5 rounded-lg bg-[#0f172a] text-white px-3 py-1 text-[11px] font-bold tracking-wide">
+              TGA • THE GLOBAL AXIS
+            </div>
+            <h1 className="text-sm font-bold text-slate-800">{tabTitles[activeTab] || 'Dashboard'}</h1>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            {/* Global Search Trigger */}
+            <button
+              onClick={() => setSearchOpen(true)}
+              className="hidden sm:flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 px-3 py-1.5 text-xs text-slate-500 w-56 justify-between"
+            >
+              <span className="flex items-center gap-1.5"><Search className="w-3.5 h-3.5" /> Search CRM...</span>
+              <kbd className="rounded bg-white border border-slate-200 px-1.5 py-0.5 text-[10px] font-mono">Ctrl+K</kbd>
+            </button>
+
+            {/* Alerts Bell */}
+            <div className="relative">
+              <button
+                onClick={() => setAlertsOpen((v) => !v)}
+                className="relative rounded-xl border border-slate-200 bg-white hover:bg-slate-50 p-2 text-slate-600"
+                aria-label="CRM Alerts"
+              >
+                <Bell className="w-4 h-4" />
+                {alerts.length > 0 && (
+                  <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center">
+                    {alerts.length}
+                  </span>
+                )}
+              </button>
+
+              {alertsOpen && (
+                <div className="absolute right-0 mt-2 w-80 rounded-2xl bg-white border border-slate-200 shadow-xl p-3 z-40">
+                  <div className="text-xs font-bold text-slate-900 mb-2">CRM Alerts & Reminders ({alerts.length})</div>
+                  <div className="max-h-72 overflow-y-auto space-y-2">
+                    {alerts.length === 0 ? (
+                      <p className="text-xs text-slate-400 py-4 text-center">All caught up!</p>
+                    ) : (
+                      alerts.map((a) => (
+                        <button
+                          key={a.id}
+                          onClick={() => {
+                            if (a.leadId) setSelectedLeadId(a.leadId);
+                            setAlertsOpen(false);
+                          }}
+                          className="w-full text-left rounded-xl border border-slate-100 hover:bg-slate-50 p-2.5 text-xs"
+                        >
+                          <div className={`font-bold ${a.severity === 'critical' ? 'text-rose-700' : a.severity === 'warning' ? 'text-amber-700' : 'text-blue-700'}`}>
+                            {a.title}
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">{a.detail}</div>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Role Badge */}
+            <div className="hidden md:flex items-center gap-2 rounded-xl bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-800">
+              <span className="w-2 h-2 rounded-full bg-emerald-500" />
+              <span>{user.role_title}</span>
+            </div>
+          </div>
+        </header>
+
+        {/* Floating Glassmorphic Quick-Access Bar per Tab */}
+        <QuickAccessDock
+          activeTab={activeTab}
+          user={user}
+          onNavigate={(t) => setActiveTab(t)}
+          onOpenSearch={() => setSearchOpen(true)}
+        />
+
+        {/* Main View */}
+        <main className="flex-1 p-4 sm:p-6 overflow-y-auto">
+          {activeTab === 'dashboard' && (
+            <DashboardView
+              user={user}
+              onNavigate={(t) => setActiveTab(t)}
+              onSelectLead={(id) => setSelectedLeadId(id)}
+            />
+          )}
+          {(activeTab === 'leads' || activeTab === 'pipeline') && (
+            <LeadsPipelineView
+              user={user}
+              initialMode={activeTab === 'leads' ? 'list' : 'kanban'}
+              onSelectLead={(id) => setSelectedLeadId(id)}
+              refreshKey={refreshKey}
+            />
+          )}
+          {activeTab === 'calculator' && <PointsCalculatorView />}
+          {activeTab === 'appointments' && <AppointmentsView />}
+          {activeTab === 'marketing-hub' && <MarketingHubView initialSub="hub" />}
+          {activeTab === 'campaigns' && <MarketingHubView initialSub="campaigns" />}
+          {activeTab === 'broadcasts' && <MarketingHubView initialSub="broadcasts" />}
+          {activeTab === 'collaterals' && <MarketingHubView initialSub="collaterals" />}
+          {activeTab === 'utms' && <MarketingHubView initialSub="utms" />}
+          {(activeTab === 'cases' || activeTab === 'documents' || activeTab === 'agreements') && (
+            <OperationsView initialTab={activeTab} />
+          )}
+          {activeTab === 'custody' && <PassportCustodyView />}
+          {activeTab === 'escalations' && <EscalationDeskView />}
+          {activeTab === 'finance' && canViewFinance && <FinanceView />}
+          {activeTab === 'compliance' && canViewCompliance && <ComplianceView />}
+          {activeTab === 'reports' && canViewReports && <ReportsScoringView />}
+          {activeTab === 'audit' && canViewAudit && <AuditHistoryView />}
+          {activeTab === 'hrms' && <HrmsView />}
+          {activeTab === 'settings' && canViewSettings && <SettingsView user={user} />}
+        </main>
+
+        {/* Bottom Passive View Audit Feed Bar */}
+        <footer className="bg-white border-t border-slate-200 px-6 py-2 text-[11px] text-slate-500">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <span className="w-2 h-2 rounded-full bg-emerald-500" />
+              <span className="font-semibold text-slate-700">Passive View Audit Feed</span>
+              <span className="rounded-full bg-amber-100 text-amber-800 px-2 py-0.5 font-semibold">{alerts.length} active alerts</span>
+            </div>
+            {canViewAudit ? (
+              <button onClick={() => setAuditFeedOpen((v) => !v)} className="text-slate-600 hover:text-slate-900 font-semibold">
+                {auditFeedOpen ? 'Click to collapse ▼' : 'Click to expand activity timeline ▲'}
+              </button>
+            ) : (
+              <div>The Global Axis 247 Immigration Services</div>
+            )}
+          </div>
+          {auditFeedOpen && canViewAudit && (
+            <div className="mt-2 pt-2 border-t border-slate-100 grid grid-cols-1 md:grid-cols-3 gap-2">
+              <div className="rounded-lg bg-slate-50 p-2"><strong>{user.role_title}</strong> • Active session in {activeTab}</div>
+              <div className="rounded-lg bg-slate-50 p-2">RBAC & Audit logging active • 12 Job Roles enabled</div>
+              <button onClick={() => { setActiveTab('audit'); setAuditFeedOpen(false); }} className="rounded-lg bg-blue-50 text-blue-700 font-semibold p-2 text-left hover:bg-blue-100">
+                Open Full Audit History →
+              </button>
+            </div>
+          )}
+        </footer>
+      </div>
+
+      {/* 3-Zone Lead Record Modal */}
+      {selectedLeadId !== null && (
+        <LeadRecordModal
+          leadId={selectedLeadId}
+          user={user}
+          onClose={() => setSelectedLeadId(null)}
+          onUpdated={() => setRefreshKey((k) => k + 1)}
+        />
+      )}
+
+      {/* Global Command Search Modal (Ctrl+K) */}
+      {searchOpen && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-start justify-center bg-slate-950/50 backdrop-blur-sm pt-20 p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden">
+            <div className="flex items-center gap-2 px-4 py-3 border-b border-slate-200">
+              <Search className="w-4 h-4 text-slate-400" />
+              <input
+                autoFocus
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search leads, cases, destinations, emails..."
+                className="flex-1 text-sm focus:outline-none"
+              />
+              <button onClick={() => setSearchOpen(false)} className="text-xs text-slate-400 hover:text-slate-700">Esc</button>
+            </div>
+            <div className="max-h-80 overflow-y-auto p-3 space-y-2 text-xs">
+              {searchResults.leads.map((l) => (
+                <button
+                  key={`l-${l.id}`}
+                  onClick={() => { setSelectedLeadId(l.id); setSearchOpen(false); }}
+                  className="w-full text-left flex items-center justify-between rounded-xl hover:bg-blue-50 p-2.5"
+                >
+                  <div>
+                    <div className="font-bold text-slate-900">{l.applicant_name} ({l.lead_code})</div>
+                    <div className="text-[11px] text-slate-500">{l.intended_destination || 'TBD'} • {l.email || l.phone}</div>
+                  </div>
+                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold">{l.pipeline_stage}</span>
+                </button>
+              ))}
+              {searchResults.cases.map((c) => (
+                <button
+                  key={`c-${c.id}`}
+                  onClick={() => { setActiveTab('cases'); setSearchOpen(false); }}
+                  className="w-full text-left flex items-center justify-between rounded-xl hover:bg-indigo-50 p-2.5"
+                >
+                  <div>
+                    <div className="font-bold text-slate-900">{c.client_name} ({c.case_code})</div>
+                    <div className="text-[11px] text-slate-500">{c.visa_category} • {c.destination}</div>
+                  </div>
+                  <span className="rounded-full bg-indigo-100 text-indigo-700 px-2 py-0.5 text-[10px] font-semibold">{c.status}</span>
+                </button>
+              ))}
+              {searchQuery && searchResults.leads.length === 0 && searchResults.cases.length === 0 && (
+                <p className="text-center text-slate-400 py-6">No matching records found.</p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const NavItem: React.FC<{ active: boolean; icon: React.ReactNode; label: string; onClick: () => void }> = ({
+  active, icon, label, onClick
+}) => (
+  <button
+    onClick={onClick}
+    className={`w-full flex items-center gap-2.5 rounded-xl px-3 py-2 font-medium transition-all duration-150 cursor-pointer ${
+      active
+        ? 'bg-gradient-to-r from-[#d4af37] to-[#f1d279] text-[#0f172a] font-bold shadow-md'
+        : 'text-slate-300 hover:bg-white/10 hover:text-white'
+    }`}
+  >
+    {icon}
+    <span className="truncate">{label}</span>
+  </button>
+);
+
+const GroupHeader: React.FC<{ label: string; open: boolean; onClick: () => void }> = ({ label, open, onClick }) => (
+  <button
+    onClick={onClick}
+    className="w-full flex items-center justify-between px-3 py-1 text-[10px] font-bold tracking-wider text-slate-400 hover:text-slate-200 uppercase"
+  >
+    <span>{label}</span>
+    {open ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+  </button>
+);
+
+export default App;
