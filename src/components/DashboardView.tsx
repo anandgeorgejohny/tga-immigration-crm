@@ -909,7 +909,7 @@ const StatCard: React.FC<{ label: string; value: string | number; sub: string; i
   sub,
   icon,
 }) => (
-  <div className="rounded-2xl bg-white border border-slate-200/80 shadow-sm p-4">
+  <div className="tga-panel rounded-2xl p-4 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md">
     <div className="flex items-center justify-between text-xs font-medium text-slate-500 mb-1.5">
       <span>{label}</span>
       {icon}
@@ -930,7 +930,7 @@ const ChannelCard: React.FC<{
 }> = ({ channel, value, unit, footerLeft, footerRight, sparkColor = '#3b82f6', onClick }) => (
   <button
     onClick={onClick}
-    className="relative overflow-hidden text-left rounded-2xl bg-white border border-slate-200/80 shadow-sm hover:border-amber-400/70 hover:-translate-y-0.5 hover:shadow-md transition-all duration-200 p-4 cursor-pointer"
+    className="tga-panel relative overflow-hidden text-left rounded-2xl hover:border-amber-400/70 hover:-translate-y-0.5 hover:shadow-md transition-all duration-200 p-4 cursor-pointer"
   >
     <div className="flex items-center justify-between text-[10px] font-bold tracking-wider text-slate-500 uppercase">
       <span>{channel}</span>

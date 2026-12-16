@@ -48,6 +48,25 @@
   height: 6px;
 }
 
+/* Luxury Frosted Glass Surface for CRM Cards & Panels */
+.tga-panel {
+  background: rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(16px) saturate(140%);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  box-shadow:
+    0 10px 30px -8px rgba(15, 23, 42, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.8);
+}
+
+.tga-app-bg {
+  background:
+    radial-gradient(circle at 12% 18%, rgba(212, 175, 55, 0.09), transparent 36%),
+    radial-gradient(circle at 88% 12%, rgba(30, 58, 138, 0.09), transparent 40%),
+    radial-gradient(circle at 50% 90%, rgba(59, 130, 246, 0.06), transparent 45%),
+    #f1f4f9;
+}
+
 ::-webkit-scrollbar-track {
   background: transparent;
 }

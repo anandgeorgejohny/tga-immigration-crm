@@ -199,6 +199,42 @@ export const OperationsView: React.FC<OperationsViewProps> = ({ initialTab = 'ca
                   </div>
                 </div>
 
+                {/* Program-Wise Parallel Trackers & Authority Portal (adapted from Program-Wise Ops & Dossier) */}
+                <div className="rounded-xl bg-slate-50/90 border border-slate-200/80 p-3.5 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-slate-800 uppercase tracking-wider text-[10px]">
+                      {selectedCase.destination} Parallel Processing & Authority Portal
+                    </span>
+                    <span className="rounded-full bg-emerald-100 text-emerald-700 px-2 py-0.5 text-[10px] font-bold">
+                      QA Score: 94/100
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {selectedCase.destination === 'Canada' ? (
+                      <>
+                        <ProgramField label="ECA (WES)" options={['Pending', 'Registered', 'Completed', 'Insufficient']} defaultVal="Completed" />
+                        <ProgramField label="IELTS / CELPIP" options={['Pending', 'Registered', 'Completed', 'Insufficient']} defaultVal="Completed" />
+                        <ProgramField label="Express Entry" options={['Completed', 'Insufficient']} defaultVal="Completed" />
+                        <ProgramField label="PNP / ITA" options={['IN PROGRESS', 'APPROVED', 'Rejected', 'DECLINED']} defaultVal="IN PROGRESS" />
+                      </>
+                    ) : selectedCase.destination === 'Australia' ? (
+                      <>
+                        <ProgramField label="Skill Assessment" options={['Check-list Issued', 'Documents Pending', 'Submitted', 'Positive', 'Negative']} defaultVal="Positive" />
+                        <ProgramField label="IELTS / PTE" options={['Pending', 'Registered', 'Completed', 'Insufficient']} defaultVal="Completed" />
+                        <ProgramField label="EOI Status" options={['Pending', 'APPROVED', 'Rejected']} defaultVal="APPROVED" />
+                        <ProgramField label="DHA Visa Status" options={['ITA Received', 'Application Submitted', 'Visa Approved', 'DHA - Docs Request']} defaultVal="Application Submitted" />
+                      </>
+                    ) : (
+                      <>
+                        <ProgramField label="Authority Portal" options={['ICP / GDRFA', 'UKVI / VFS', 'IRCC', 'DIAC / ImmiAccount', 'German Consular']} defaultVal="ICP / GDRFA" />
+                        <ProgramField label="Portal Ref #" options={['REF-2026-8841', 'GWF-991024', 'TRN-44102']} defaultVal="REF-2026-8841" />
+                        <ProgramField label="Attestation / Legal" options={['Pending', 'In Progress', 'Completed']} defaultVal="Completed" />
+                        <ProgramField label="Biometrics / Medical" options={['Scheduled', 'Completed', 'Not Required']} defaultVal="Completed" />
+                      </>
+                    )}
+                  </div>
+                </div>
+
                 {/* Missing Mandatory Warning */}
                 {selectedCase.missingMandatoryCount > 0 && (
                   <div className="flex items-center gap-2 rounded-xl bg-amber-50 border border-amber-200 px-4 py-2.5 text-xs font-semibold text-amber-900">
@@ -405,6 +441,18 @@ export const OperationsView: React.FC<OperationsViewProps> = ({ initialTab = 'ca
           </div>
         </div>
       )}
+    </div>
+  );
+};
+
+const ProgramField: React.FC<{ label: string; options: string[]; defaultVal: string }> = ({ label, options, defaultVal }) => {
+  const [val, setVal] = useState(defaultVal);
+  return (
+    <div>
+      <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">{label}</label>
+      <select value={val} onChange={(e) => setVal(e.target.value)} className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-800">
+        {options.map((o) => <option key={o} value={o}>{o}</option>)}
+      </select>
     </div>
   );
 };

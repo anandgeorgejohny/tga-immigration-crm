@@ -157,7 +157,7 @@ export function App() {
   };
 
   return (
-    <div className="min-h-screen flex bg-[#f5f6fa] text-slate-900">
+    <div className="min-h-screen flex tga-app-bg text-slate-900">
       {/* Mobile overlay */}
       {sidebarOpen && (
         <div onClick={() => setSidebarOpen(false)} className="fixed inset-0 z-30 bg-slate-950/50 lg:hidden" />
@@ -321,8 +321,8 @@ export function App() {
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0">
-        {/* Top Bar */}
-        <header className="h-16 bg-white border-b border-slate-200/80 px-4 sm:px-6 flex items-center justify-between gap-4 sticky top-0 z-20">
+        {/* Top Bar (Frosted Glass) */}
+        <header className="h-16 bg-white/75 backdrop-blur-xl border-b border-white/60 shadow-sm px-4 sm:px-6 flex items-center justify-between gap-4 sticky top-0 z-20">
           <div className="flex items-center gap-3">
             <button onClick={() => setSidebarOpen(true)} className="lg:hidden p-1.5 rounded-lg hover:bg-slate-100">
               <Menu className="w-5 h-5 text-slate-700" />
@@ -440,7 +440,7 @@ export function App() {
         </main>
 
         {/* Bottom Passive View Audit Feed Bar */}
-        <footer className="bg-white border-t border-slate-200 px-6 py-2 text-[11px] text-slate-500">
+        <footer className="bg-white/80 backdrop-blur-xl border-t border-white/60 px-6 py-2 text-[11px] text-slate-500">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <span className="w-2 h-2 rounded-full bg-emerald-500" />
