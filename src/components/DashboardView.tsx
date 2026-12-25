@@ -6,6 +6,12 @@ import {
 import { apiFetch, User } from '../api';
 import { Tile3D } from './Tile3D';
 import { Pipeline3DStage } from './Pipeline3DStage';
+import { PROGRAMS, programForCase, stageCoverage } from '../logic/programs';
+import { completeness, expiryRadar } from '../logic/documents';
+import type { DocumentSlot } from '../logic/documents';
+import { escalationLevel, queues as taskQueues, slaStatus } from '../logic/tasks';
+import type { CaseTask, TaskStatus } from '../logic/tasks';
+import { evaluateHandover } from '../logic/handover';
 
 interface DashboardViewProps {
   user: User;
@@ -16,12 +22,24 @@ interface DashboardViewProps {
 export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, onSelectLead }) => {
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [opsCases, setOpsCases] = useState<any[]>([]);
+  const [opsDocuments, setOpsDocuments] = useState<any[]>([]);
 
   useEffect(() => {
     setLoading(true);
     apiFetch('/api/dashboard')
       .then(setData)
       .finally(() => setLoading(false));
+    // Best-effort parallel fetches: these feed the operations queues
+    // (verification backlog, expiry radar, SLA/blocked tasks, handover)
+    // until the dashboard API returns them itself. Each defaults to []
+    // on failure so the dashboard never breaks if they are unavailable.
+    apiFetch('/api/cases')
+      .then((r: any) => setOpsCases(Array.isArray(r) ? r : (r?.cases ?? [])))
+      .catch(() => setOpsCases([]));
+    apiFetch('/api/documents')
+      .then((r: any) => setOpsDocuments(Array.isArray(r) ? r : (r?.documents ?? [])))
+      .catch(() => setOpsDocuments([]));
   }, [user.id]);
 
   if (loading || !data) {
@@ -36,6 +54,120 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
       </div>
     );
   }
+
+  // ---------- COMPUTED OPERATIONS QUEUES (logic modules, not hardcoded) ----------
+  const hasOpsCases = opsCases.length > 0;
+  const hasOpsDocuments = opsDocuments.length > 0;
+
+  const normaliseTaskStatus = (raw: any): TaskStatus => {
+    const v = String(raw ?? 'Open').trim().toLowerCase().replace(/[\s-]+/g, '_');
+    if (v === 'in_progress') return 'in_progress';
+    if (v === 'on_hold' || v === 'waiting_client') return 'waiting_client';
+    if (v === 'waiting_authority') return 'waiting_authority';
+    if (v === 'waiting_payment') return 'waiting_payment';
+    if (v === 'completed' || v === 'complete' || v === 'done') return 'completed';
+    if (v === 'cancelled' || v === 'canceled') return 'cancelled';
+    return 'open';
+  };
+  const allTasks: CaseTask[] = opsCases.flatMap((c: any) =>
+    (Array.isArray(c.tasks) ? c.tasks : []).map((t: any) => {
+      const assignee = t.assigned_to ?? t.assignee ?? t.owner ?? t.assigneeId ?? t.assigned_user_id;
+      return {
+        ...t,
+        id: String(t.id ?? `${c.id ?? c.case_code}-${t.title ?? t.task_type ?? 'task'}`),
+        caseId: String(c.id ?? c.case_code ?? ''),
+        case_code: c.case_code,
+        client_name: c.client_name,
+        title: t.title ?? t.task_type ?? 'Task',
+        dueAt: t.due_date ?? t.dueAt ?? null,
+        status: normaliseTaskStatus(t.status),
+        assigneeId: assignee != null && assignee !== '' ? String(assignee) : null,
+      } as CaseTask;
+    }),
+  );
+  const opsTaskQueues = taskQueues(allTasks, String(user.id));
+  const pendingTaskCount = allTasks.filter(
+    (t) => t.status !== 'completed' && t.status !== 'cancelled',
+  ).length;
+  const escalatedTaskCount = opsTaskQueues.overdue.filter(
+    (t) => escalationLevel(t) !== 'none',
+  ).length;
+
+  const isDocVerified = (d: any): boolean =>
+    d.verified === true || String(d.status ?? '').trim().toLowerCase() === 'verified';
+  const isDocArchived = (d: any): boolean =>
+    String(d.status ?? '').trim().toLowerCase() === 'archived';
+  const adaptedDocuments = opsDocuments.map((d: any) => {
+    const rawStatus = String(d.status ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+    const known = ['requested', 'uploaded', 'under_review', 'verified', 'rejected', 'expired', 'archived'];
+    const expiryDate = d.expiry_date || d.expiryDate || null;
+    return {
+      ...d,
+      expiryDate: expiryDate && !Number.isNaN(Date.parse(expiryDate)) ? expiryDate : null,
+      status: isDocVerified(d) ? 'verified' : known.includes(rawStatus) ? rawStatus : 'uploaded',
+      mandatory: d.mandatory ?? d.is_mandatory ?? true,
+      label: d.doc_name ?? d.label ?? d.file_name ?? 'Document',
+    } as unknown as DocumentSlot;
+  });
+  const verificationBacklog = opsDocuments.filter((d: any) => !isDocVerified(d) && !isDocArchived(d));
+  const verifiedDocumentCount = opsDocuments.filter((d: any) => isDocVerified(d) && !isDocArchived(d)).length;
+  const activeDocumentCount = opsDocuments.filter((d: any) => !isDocArchived(d)).length;
+  let expiry = { expired: [] as any[], within30: [] as any[] };
+  try {
+    const radar = expiryRadar(adaptedDocuments);
+    expiry = { expired: radar.expired, within30: radar.within30 };
+  } catch {
+    expiry = { expired: [], within30: [] };
+  }
+  const expiringDocumentCount = expiry.expired.length + expiry.within30.length;
+
+  const caseCompleteness = (c: any) => {
+    const docs = adaptedDocuments.filter((d: any) =>
+      ((d.case_id ?? d.caseId) != null && c.id != null &&
+        String(d.case_id ?? d.caseId) === String(c.id)) ||
+      (d.case_code != null && c.case_code != null && d.case_code === c.case_code));
+    return docs.length > 0 ? completeness(docs) : null;
+  };
+  const missingMandatoryCount = (c: any): number => caseCompleteness(c)?.blocking.length ?? 0;
+  const readyCaseCount = (() => {
+    if (!hasOpsCases || !hasOpsDocuments) return null;
+    const scored = opsCases.map((c: any) => caseCompleteness(c)).filter(Boolean) as any[];
+    return scored.length > 0 ? scored.filter((x: any) => x.percent >= 65).length : null;
+  })();
+
+  const handoverCases = opsCases.filter((c: any) =>
+    String(c.status ?? '').toLowerCase().includes('handover') ||
+    c.process_stage === 'Getting Started');
+  const handoverEvaluations = handoverCases.map((c: any) => {
+    let evaluation: any = null;
+    try {
+      evaluation = evaluateHandover({
+        ...c,
+        agreement_signed: c.agreement_signed ?? c.agreementSigned,
+        payment_cleared_or_plan: c.payment_cleared_or_plan ?? c.paymentClearedOrPlan,
+        kyc_complete: c.kyc_complete ?? c.kycComplete,
+        documents_received: c.documents_received ?? c.documentsReceived ??
+          (caseCompleteness(c)?.mandatoryVerified ? true : undefined),
+        client_brief: c.client_brief ?? c.clientBrief ??
+          (c.client_brief_text || c.sales_notes || c.brief ? true : undefined),
+      });
+    } catch {
+      evaluation = null;
+    }
+    return { caseRecord: c, evaluation };
+  });
+  const handoverMissingGateCount = handoverEvaluations.reduce(
+    (sum: number, h: any) => sum + (h.evaluation?.missing?.length ?? 0), 0);
+  const handoverReadyCount = handoverEvaluations.filter((h: any) => h.evaluation?.ready).length;
+
+  let programCoverage: ReturnType<typeof stageCoverage> | null = null;
+  try {
+    programCoverage = hasOpsCases ? stageCoverage(opsCases) : null;
+  } catch {
+    programCoverage = null;
+  }
+  const programsCoveredCount = programCoverage?.programs.filter((pr) => pr.totalClients > 0).length ?? 0;
+  const programCoverageLabel = `${programsCoveredCount}/${PROGRAMS.length}`;
 
   // ---------- SALES EXECUTIVE PERSONAL DASHBOARD ----------
   if (data.roleView === 'sales_executive') {
@@ -274,10 +406,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
     return (
       <div className="space-y-6">
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-          <StatCard label="Pending Documents" value={k.pendingDocuments} sub="Awaiting verification" icon={<Clock className="w-4 h-4 text-amber-600" />} />
-          <StatCard label="Verified Documents" value={k.verifiedDocuments} sub="Cleared for filing" icon={<CheckCircle2 className="w-4 h-4 text-emerald-600" />} />
-          <StatCard label="Expiring Documents" value={k.expiringDocuments} sub="Renewal alert" icon={<AlertTriangle className="w-4 h-4 text-rose-600" />} />
-          <StatCard label="Ready for Submission" value={k.casesReadyForSubmission} sub="Cases >= 65%" icon={<Briefcase className="w-4 h-4 text-blue-600" />} />
+          <StatCard label="Pending Documents" value={hasOpsDocuments ? verificationBacklog.length : k.pendingDocuments} sub="Awaiting verification" icon={<Clock className="w-4 h-4 text-amber-600" />} />
+          <StatCard label="Verified Documents" value={hasOpsDocuments ? verifiedDocumentCount : k.verifiedDocuments} sub="Cleared for filing" icon={<CheckCircle2 className="w-4 h-4 text-emerald-600" />} />
+          <StatCard label="Expiring Documents" value={hasOpsDocuments ? expiringDocumentCount : k.expiringDocuments} sub="Renewal alert" icon={<AlertTriangle className="w-4 h-4 text-rose-600" />} />
+          <StatCard label="Ready for Submission" value={readyCaseCount ?? k.casesReadyForSubmission} sub="Cases >= 65%" icon={<Briefcase className="w-4 h-4 text-blue-600" />} />
         </div>
         <div className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-sm">
           <div className="flex items-center justify-between mb-3">
@@ -285,12 +417,31 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
             <button onClick={() => onNavigate('documents')} className="text-xs font-semibold text-blue-600 hover:underline">Open Document Vault →</button>
           </div>
           <div className="space-y-2 text-xs">
-            {data.documents.map((d: any) => (
+            {data.documents.map((d: any) => {
+              const expiryRaw = d.expiry_date || d.expiryDate;
+              const expiryDays = expiryRaw && !Number.isNaN(Date.parse(expiryRaw))
+                ? Math.round((new Date(expiryRaw).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 86400000)
+                : null;
+              const uploader = d.uploaded_by ?? d.uploadedBy;
+              const makerChecker = uploader != null && uploader !== '' &&
+                (String(uploader) === String(user.role_title) || String(uploader) === String(user.username));
+              return (
               <div key={d.id} className="flex items-center justify-between rounded-xl border border-slate-100 p-3">
                 <div><div className="font-bold">{d.doc_name}</div><div className="text-slate-500">{d.file_name} • {d.doc_category}</div></div>
-                <span className={`rounded-full px-2.5 py-0.5 font-semibold ${d.verified ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}`}>{d.verified ? 'Verified' : 'Pending Review'}</span>
+                <div className="text-right">
+                  {expiryDays !== null && (
+                    <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${expiryDays < 0 ? 'bg-rose-100 text-rose-700' : expiryDays <= 30 ? 'bg-amber-100 text-amber-800' : 'bg-blue-50 text-blue-700'}`}>
+                      {expiryDays < 0 ? `Expired ${Math.abs(expiryDays)}d ago` : `Expires in ${expiryDays}d`}
+                    </span>
+                  )}{' '}
+                  {makerChecker && (
+                    <span className="rounded-full bg-amber-100 text-amber-800 px-2.5 py-0.5 text-[11px] font-semibold">Maker-checker</span>
+                  )}{' '}
+                  <span className={`rounded-full px-2.5 py-0.5 font-semibold ${d.verified ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}`}>{d.verified ? 'Verified' : 'Pending Review'}</span>
+                </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       </div>
@@ -300,13 +451,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
   // ---------- CASE PROCESSING OFFICER DASHBOARD ----------
   if (data.roleView === 'case_officer') {
     const k = data.kpis;
+    const caseStageText = (c: any) => `${c.status ?? ''} ${c.process_stage ?? ''}`.toLowerCase();
+    const computedInProgress = opsCases.filter((c: any) => !/lodged|submitted|granted|decision|completed|closed/.test(caseStageText(c))).length;
+    const computedSubmitted = opsCases.filter((c: any) => /lodged|submitted/.test(caseStageText(c))).length;
+    const computedGranted = opsCases.filter((c: any) => /granted/.test(caseStageText(c))).length;
     return (
       <div className="space-y-6">
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-          <StatCard label="Cases in Progress" value={k.casesInProgress} sub="Active preparation" icon={<Briefcase className="w-4 h-4 text-blue-600" />} />
-          <StatCard label="Submitted Cases" value={k.submittedCases} sub="Lodged with authority" icon={<Clock className="w-4 h-4 text-indigo-600" />} />
-          <StatCard label="Awaiting Action" value={k.awaitingClientAction} sub="Pending approval/hold" icon={<AlertTriangle className="w-4 h-4 text-amber-600" />} />
-          <StatCard label="Visa Decisions" value={k.visaDecisionUpdates} sub="Granted" icon={<CheckCircle2 className="w-4 h-4 text-emerald-600" />} />
+          <StatCard label="Cases in Progress" value={hasOpsCases ? computedInProgress : k.casesInProgress} sub="Active preparation" icon={<Briefcase className="w-4 h-4 text-blue-600" />} />
+          <StatCard label="Submitted Cases" value={hasOpsCases ? computedSubmitted : k.submittedCases} sub="Lodged with authority" icon={<Clock className="w-4 h-4 text-indigo-600" />} />
+          <StatCard label="Awaiting Action" value={allTasks.length > 0 ? opsTaskQueues.blocked.length : k.awaitingClientAction} sub="Pending approval/hold" icon={<AlertTriangle className="w-4 h-4 text-amber-600" />} />
+          <StatCard label="Visa Decisions" value={hasOpsCases ? computedGranted : k.visaDecisionUpdates} sub="Granted" icon={<CheckCircle2 className="w-4 h-4 text-emerald-600" />} />
         </div>
         <div className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-sm">
           <div className="flex items-center justify-between mb-3">
@@ -314,12 +469,37 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
             <button onClick={() => onNavigate('cases')} className="text-xs font-semibold text-blue-600 hover:underline">Manage Cases →</button>
           </div>
           <div className="space-y-2 text-xs">
-            {data.cases.map((c: any) => (
+            {data.cases.map((c: any) => {
+              const program = programForCase(c);
+              const forCase = (t: CaseTask) => String(t.caseId ?? '') === String(c.id ?? '') ||
+                ((t as any).case_code != null && (t as any).case_code === c.case_code);
+              const overdueTask = opsTaskQueues.overdue.find(forCase);
+              const blockedTask = opsTaskQueues.blocked.find(forCase);
+              const dueTodayTask = opsTaskQueues.dueToday.find(forCase);
+              const nextTask = overdueTask ?? blockedTask ?? dueTodayTask ??
+                opsTaskQueues.myTasks.find(forCase);
+              const nextAction = c.next_action || nextTask?.title;
+              return (
               <div key={c.id} className="flex items-center justify-between rounded-xl border border-slate-100 p-3">
                 <div><div className="font-bold">{c.client_name} ({c.case_code})</div><div className="text-slate-500">{c.visa_category} • {c.destination}</div></div>
-                <span className="rounded-full bg-blue-50 text-blue-700 px-2.5 py-0.5 font-semibold">{c.process_stage} ({c.progress_percent}%)</span>
+                <div className="text-right">
+                  {program && (
+                    <span className="rounded-full bg-blue-50 text-blue-700 px-2.5 py-0.5 text-[11px] font-semibold">{program.name}</span>
+                  )}{' '}
+                  {overdueTask ? (
+                    <span className="rounded-full bg-rose-100 text-rose-700 px-2.5 py-0.5 text-[11px] font-semibold">SLA breached</span>
+                  ) : blockedTask ? (
+                    <span className="rounded-full bg-amber-100 text-amber-800 px-2.5 py-0.5 text-[11px] font-semibold">Blocked</span>
+                  ) : dueTodayTask ? (
+                    <span className="rounded-full bg-amber-100 text-amber-800 px-2.5 py-0.5 text-[11px] font-semibold">Due today</span>
+                  ) : nextAction ? (
+                    <span className="rounded-full bg-blue-50 text-blue-700 px-2.5 py-0.5 text-[11px] font-semibold">{nextAction}</span>
+                  ) : null}{' '}
+                  <span className="rounded-full bg-blue-50 text-blue-700 px-2.5 py-0.5 font-semibold">{c.process_stage} ({c.progress_percent}%)</span>
+                </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       </div>
@@ -453,9 +633,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
           <StatCard label="Active Cases" value={k.activeCases} sub="In processing" icon={<Briefcase className="w-4 h-4 text-blue-600" />} />
           <StatCard label="Lodged" value={k.lodgedCases} sub="With authorities" icon={<Clock className="w-4 h-4 text-indigo-600" />} />
           <StatCard label="Visas Granted" value={k.grantedCases} sub="Approved" icon={<CheckCircle2 className="w-4 h-4 text-emerald-600" />} />
-          <StatCard label="Pending Tasks" value={k.pendingTasks} sub="TMS queue" icon={<AlertTriangle className="w-4 h-4 text-amber-600" />} />
-          <StatCard label="Unverified Docs" value={k.unverifiedDocs} sub="Needs review" icon={<FileText className="w-4 h-4 text-rose-600" />} />
-          <StatCard label="Handover Queue" value={k.pendingHandovers} sub="From Won sales" icon={<Users className="w-4 h-4 text-slate-700" />} />
+          <StatCard label="Pending Tasks" value={allTasks.length > 0 ? pendingTaskCount : k.pendingTasks} sub="TMS queue" icon={<AlertTriangle className="w-4 h-4 text-amber-600" />} />
+          <StatCard label="Unverified Docs" value={hasOpsDocuments ? verificationBacklog.length : k.unverifiedDocs} sub="Needs review" icon={<FileText className="w-4 h-4 text-rose-600" />} />
+          <StatCard label="Handover Queue" value={hasOpsCases ? handoverCases.length : k.pendingHandovers} sub="From Won sales" icon={<Users className="w-4 h-4 text-slate-700" />} />
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -467,7 +647,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
               </button>
             </div>
             <div className="space-y-3">
-              {data.cases.map((c: any) => (
+              {data.cases.map((c: any) => {
+                const program = programForCase(c);
+                const missingMandatory = missingMandatoryCount(c);
+                return (
                 <div key={c.id} className="flex items-center justify-between rounded-xl border border-slate-100 p-3">
                   <div>
                     <div className="text-sm font-semibold text-slate-900">{c.client_name}</div>
@@ -476,12 +659,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
                     </div>
                   </div>
                   <div className="text-right">
+                    {program && (
+                      <span className="inline-block rounded-full bg-blue-50 text-blue-700 px-2.5 py-0.5 text-[11px] font-semibold">
+                        {program.name}
+                      </span>
+                    )}{' '}
+                    {missingMandatory > 0 && (
+                      <span className="inline-block rounded-full bg-amber-100 text-amber-800 px-2.5 py-0.5 text-[11px] font-semibold">
+                        {missingMandatory} missing mandatory
+                      </span>
+                    )}{' '}
                     <span className="inline-block rounded-full bg-blue-50 text-blue-700 px-2.5 py-0.5 text-[11px] font-semibold">
                       {c.process_stage} ({c.progress_percent}%)
                     </span>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 
@@ -507,6 +701,110 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
             </div>
           </div>
         </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div className="rounded-2xl bg-white border border-slate-200/80 shadow-sm p-5">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Verification Backlog</h3>
+                <p className="text-xs text-slate-500">
+                  {hasOpsDocuments ? verificationBacklog.length : k.unverifiedDocs} unverified • Programs covered {hasOpsCases ? programCoverageLabel : '—'}
+                </p>
+              </div>
+              <button onClick={() => onNavigate('documents')} className="text-xs font-semibold text-blue-600 hover:underline">
+                View All →
+              </button>
+            </div>
+            <div className="space-y-2.5">
+              {verificationBacklog.length === 0 ? (
+                <p className="text-xs text-slate-400 py-6 text-center">No documents awaiting verification.</p>
+              ) : (
+                verificationBacklog.slice(0, 5).map((d: any) => (
+                  <div key={d.id} className="flex items-center justify-between rounded-xl border border-slate-100 p-3">
+                    <div>
+                      <div className="text-sm font-semibold text-slate-900">{d.doc_name || d.label || d.file_name}</div>
+                      <div className="text-xs text-slate-500">{d.file_name} • {d.doc_category}</div>
+                    </div>
+                    <span className="rounded-full bg-amber-100 text-amber-800 px-2.5 py-0.5 text-[11px] font-semibold">
+                      Pending Review
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          <div className="rounded-2xl bg-white border border-slate-200/80 shadow-sm p-5">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Expiry Radar</h3>
+                <p className="text-xs text-slate-500">
+                  {expiry.expired.length} expired • {expiry.within30.length} within 30 days
+                </p>
+              </div>
+              <button onClick={() => onNavigate('documents')} className="text-xs font-semibold text-blue-600 hover:underline">
+                View All →
+              </button>
+            </div>
+            <div className="space-y-2.5">
+              {expiry.expired.length + expiry.within30.length === 0 ? (
+                <p className="text-xs text-slate-400 py-6 text-center">No documents expiring within 30 days.</p>
+              ) : (
+                [...expiry.expired, ...expiry.within30].slice(0, 5).map((entry: any, entryIdx: number) => (
+                  <div key={entry.document.id ?? entryIdx} className="flex items-center justify-between rounded-xl border border-slate-100 p-3">
+                    <div>
+                      <div className="text-sm font-semibold text-slate-900">{entry.document.doc_name || entry.document.label || entry.document.file_name}</div>
+                      <div className="text-xs text-slate-500">{entry.document.file_name} • {entry.expiryDate}</div>
+                    </div>
+                    <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${entry.daysLeft < 0 ? 'bg-rose-100 text-rose-700' : 'bg-amber-100 text-amber-800'}`}>
+                      {entry.daysLeft < 0 ? `Expired ${Math.abs(entry.daysLeft)}d ago` : `Expires in ${entry.daysLeft}d`}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          <div className="rounded-2xl bg-white border border-slate-200/80 shadow-sm p-5">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">SLA &amp; Blocked Tasks</h3>
+                <p className="text-xs text-slate-500">
+                  {opsTaskQueues.overdue.length} overdue ({escalatedTaskCount} escalated) • {opsTaskQueues.blocked.length} blocked • {opsTaskQueues.dueToday.length} due today
+                  {hasOpsCases ? ` • ${handoverCases.length} handovers (${handoverReadyCount} ready, ${handoverMissingGateCount} missing gates)` : ''}
+                </p>
+              </div>
+              <button onClick={() => onNavigate('cases')} className="text-xs font-semibold text-blue-600 hover:underline">
+                View All →
+              </button>
+            </div>
+            <div className="space-y-2.5">
+              {opsTaskQueues.overdue.length + opsTaskQueues.blocked.length === 0 ? (
+                <p className="text-xs text-slate-400 py-6 text-center">No overdue or blocked tasks.</p>
+              ) : (
+                [...opsTaskQueues.overdue, ...opsTaskQueues.blocked.filter((t) => !opsTaskQueues.overdue.includes(t))]
+                  .slice(0, 5)
+                  .map((t: CaseTask) => {
+                    const sla = slaStatus(t);
+                    const escalation = escalationLevel(t);
+                    return (
+                      <div key={t.id} className="flex items-center justify-between rounded-xl border border-slate-100 p-3">
+                        <div>
+                          <div className="text-sm font-semibold text-slate-900">{t.title}</div>
+                          <div className="text-xs text-slate-500">
+                            {(t as any).case_code} • {(t as any).client_name} • Due {t.dueAt || 'TBD'}
+                          </div>
+                        </div>
+                        <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${sla.status === 'breached' ? 'bg-rose-100 text-rose-700' : 'bg-amber-100 text-amber-800'}`}>
+                          {sla.status === 'breached' ? `Overdue • ${escalation}` : 'Blocked'}
+                        </span>
+                      </div>
+                    );
+                  })
+              )}
+            </div>
+          </div>
+        </div>
       </div>
     );
   }
@@ -514,6 +812,36 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
   // ---------- EXECUTIVE / SALES MANAGER / SALES HEAD / ADMIN DASHBOARD ----------
   const k = data.kpis;
   const maxStage = Math.max(1, ...data.stageDistribution.map((s: any) => s.count));
+  // Computed quality scores (fall back to the previous fixed values when
+  // the underlying ops data has not loaded / is unavailable).
+  const clampPct = (v: number) => Math.max(0, Math.min(100, Math.round(v)));
+  const scoreOf = (pct: number) => `${Math.round(pct / 10)}/10`;
+  const documentReadinessPct = hasOpsDocuments && activeDocumentCount > 0
+    ? clampPct((verifiedDocumentCount / activeDocumentCount) * 100) : 82;
+  const lodgedCaseCount = hasOpsCases
+    ? opsCases.filter((c: any) => /lodged|submitted/i.test(`${c.status ?? ''} ${c.process_stage ?? ''}`)).length
+    : k.lodgedCases;
+  const activeCaseCount = hasOpsCases
+    ? opsCases.filter((c: any) => !/granted|completed|closed/i.test(`${c.status ?? ''} ${c.process_stage ?? ''}`)).length
+    : k.activeCases;
+  const authorityClearancePct = activeCaseCount > 0
+    ? clampPct((lodgedCaseCount / activeCaseCount) * 100) : 74;
+  const compliancePct = hasOpsDocuments || allTasks.length > 0
+    ? clampPct(100 - ((verificationBacklog.length + opsTaskQueues.overdue.length) /
+        Math.max(1, activeDocumentCount + pendingTaskCount)) * 100)
+    : 92;
+  const salesConversionPct = k.winRate != null ? clampPct(Number(k.winRate)) : 80;
+  const approvalQualityPct = k.discountApprovalsPending != null
+    ? clampPct(100 - Math.min(40, Number(k.discountApprovalsPending) * 5)) : 96;
+  const stageTotal = data.stageDistribution.reduce((sum: number, x: any) => sum + (x.count || 0), 0);
+  const donutFirst = stageTotal > 0
+    ? Math.round(((data.stageDistribution[0]?.count || 0) / stageTotal) * 240) : 165;
+  const donutSecond = stageTotal > 0
+    ? Math.round(((data.stageDistribution[1]?.count || 0) / stageTotal) * 240) : 75;
+  const pipelineCaseA = (hasOpsCases ? opsCases[0] : undefined) ?? data.cases?.[0];
+  const pipelineCaseB = (hasOpsCases ? opsCases[1] : undefined) ?? data.cases?.[1];
+  const heightFromProgress = (c: any, fallback: number) =>
+    c?.progress_percent != null ? Math.max(0.2, Math.min(0.95, Number(c.progress_percent) / 100)) : fallback;
 
   return (
     <div className="space-y-6">
@@ -540,7 +868,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
           annotation={{
             title: 'Operations Caseload',
             badge: `${k.activeCases} active`,
-            detail: `${k.lodgedCases} lodged with authorities • ${k.grantedCases} visas granted.`,
+            detail: `${k.lodgedCases} lodged with authorities • ${k.grantedCases} visas granted.` +
+              (hasOpsDocuments || hasOpsCases
+                ? ` ${verificationBacklog.length} docs awaiting verification • ${expiringDocumentCount} expiring • ${hasOpsCases ? handoverCases.length : k.pendingHandovers} handovers pending • Programs covered ${hasOpsCases ? programCoverageLabel : '—'}.`
+                : ''),
           }}
           onSelect={() => onNavigate('cases')}
         >
@@ -614,7 +945,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
           annotation={{
             title: 'Quality & Compliance Telemetry',
             badge: 'Audit: Passed',
-            detail: 'Document Readiness 8/10, Authority Clearance 7/10, AML & PDPL Screening 9/10.',
+            detail: `Document Readiness ${scoreOf(documentReadinessPct)}, Authority Clearance ${scoreOf(authorityClearancePct)}, AML & PDPL Screening ${scoreOf(compliancePct)}.`,
           }}
         >
           <div className="p-5 space-y-4">
@@ -626,13 +957,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
               <span className="rounded-full bg-emerald-100 text-emerald-700 px-2.5 py-0.5 text-[10px] font-bold">Audit: Passed</span>
             </div>
             <div className="grid grid-cols-2 gap-4 py-1">
-              <SemiGauge label="Sales Conversion" score="8/10" status="Optimal" pct={80} color="#d97706" />
-              <SemiGauge label="Approval Quality" score="10/10" status="Good" pct={96} color="#10b981" />
+              <SemiGauge label="Sales Conversion" score={scoreOf(salesConversionPct)} status="Optimal" pct={salesConversionPct} color="#d97706" />
+              <SemiGauge label="Approval Quality" score={scoreOf(approvalQualityPct)} status="Good" pct={approvalQualityPct} color="#10b981" />
             </div>
             <div className="space-y-2.5 pt-1 text-xs">
-              <MetricBar label="Document Readiness & Vault" score="8/10" pct={82} color="from-amber-400 to-emerald-500" />
-              <MetricBar label="Authority Clearance & SLA" score="7/10" pct={74} color="from-amber-400 to-blue-500" />
-              <MetricBar label="Compliance & AML Screening" score="9/10" pct={92} color="from-emerald-400 to-emerald-600" />
+              <MetricBar label="Document Readiness & Vault" score={scoreOf(documentReadinessPct)} pct={documentReadinessPct} color="from-amber-400 to-emerald-500" />
+              <MetricBar label="Authority Clearance & SLA" score={scoreOf(authorityClearancePct)} pct={authorityClearancePct} color="from-amber-400 to-blue-500" />
+              <MetricBar label="Compliance & AML Screening" score={scoreOf(compliancePct)} pct={compliancePct} color="from-emerald-400 to-emerald-600" />
             </div>
           </div>
         </Tile3D>
@@ -653,31 +984,41 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
                 id: 'w1',
                 label: 'W1',
                 valueText: 'Baseline Intake',
-                heightScore: 0.34,
+                heightScore: k.totalLeads > 0
+                  ? Math.max(0.2, Math.min(0.6, 0.25 + (k.leadsToday / k.totalLeads) * 0.5)) : 0.34,
                 annotation: 'Initial weekly lead & consultation baseline across Dubai & Abu Dhabi desks.',
                 accentHex: 0x263f68,
               },
               {
                 id: 'w2',
                 label: 'W2',
-                valueText: 'TGA-CS-2002 • Canada PR',
-                heightScore: 0.48,
-                annotation: 'Maya Al Marri — Canada Express Entry (WES ECA submitted, 68% complete).',
+                valueText: pipelineCaseA
+                  ? `${pipelineCaseA.case_code} • ${pipelineCaseA.destination}` : 'TGA-CS-2002 • Canada PR',
+                heightScore: heightFromProgress(pipelineCaseA, 0.48),
+                annotation: pipelineCaseA
+                  ? `${pipelineCaseA.client_name} — ${pipelineCaseA.visa_category} (${pipelineCaseA.process_stage}, ${pipelineCaseA.progress_percent}% complete).`
+                  : 'Maya Al Marri — Canada Express Entry (WES ECA submitted, 68% complete).',
                 accentHex: 0x263f68,
               },
               {
                 id: 'w3',
                 label: 'W3',
-                valueText: 'TGA-CS-2003 • Australia',
-                heightScore: 0.62,
-                annotation: 'Omar Al Nuaimi — Australia Student Visa (CoE received, lodged, 88% complete).',
+                valueText: pipelineCaseB
+                  ? `${pipelineCaseB.case_code} • ${pipelineCaseB.destination}` : 'TGA-CS-2003 • Australia',
+                heightScore: heightFromProgress(pipelineCaseB, 0.62),
+                annotation: pipelineCaseB
+                  ? `${pipelineCaseB.client_name} — ${pipelineCaseB.visa_category} (${pipelineCaseB.process_stage}, ${pipelineCaseB.progress_percent}% complete).`
+                  : 'Omar Al Nuaimi — Australia Student Visa (CoE received, lodged, 88% complete).',
                 accentHex: 0x263f68,
               },
               {
                 id: 'w4',
                 label: 'W4 (Current)',
                 valueText: `AED ${Number(k.revenueCollected).toLocaleString()} Collected`,
-                heightScore: 0.94,
+                heightScore: Number(k.revenueCollected) + Number(k.pendingReceivables) > 0
+                  ? Math.max(0.5, Math.min(0.98,
+                      Number(k.revenueCollected) / (Number(k.revenueCollected) + Number(k.pendingReceivables))))
+                  : 0.94,
                 annotation: `Active Peak Caseload: ${k.activeCases} Active Cases • TGA-CS-2001 UAE Golden Visa • Receivables AED ${Number(k.pendingReceivables).toLocaleString()}.`,
                 accentHex: 0xd5ad65,
               },
@@ -685,7 +1026,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
                 id: 'proj',
                 label: 'Projection',
                 valueText: 'Target Trajectory',
-                heightScore: 0.78,
+                heightScore: k.winRate != null
+                  ? Math.max(0.4, Math.min(0.95, Number(k.winRate) / 100)) : 0.78,
                 annotation: 'Projected next-period retainer inflow across Dubai HQ & Abu Dhabi desks.',
                 accentHex: 0x14294b,
               },
@@ -711,8 +1053,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, onNavigate, 
               <div className="relative w-36 h-36 flex items-center justify-center">
                 <svg viewBox="0 0 100 100" className="w-full h-full -rotate-90">
                   <circle cx="50" cy="50" r="38" fill="none" stroke="#e2e8f0" strokeWidth="12" />
-                  <circle cx="50" cy="50" r="38" fill="none" stroke="#d4af37" strokeWidth="12" strokeDasharray="165 240" strokeLinecap="round" />
-                  <circle cx="50" cy="50" r="38" fill="none" stroke="#1e3a8a" strokeWidth="12" strokeDasharray="75 240" strokeDashoffset="-170" strokeLinecap="round" />
+                  <circle cx="50" cy="50" r="38" fill="none" stroke="#d4af37" strokeWidth="12" strokeDasharray={`${donutFirst} 240`} strokeLinecap="round" />
+                  <circle cx="50" cy="50" r="38" fill="none" stroke="#1e3a8a" strokeWidth="12" strokeDasharray={`${donutSecond} 240`} strokeDashoffset={`${-(donutFirst + 5)}`} strokeLinecap="round" />
                 </svg>
                 <div className="absolute text-center">
                   <div className="text-2xl font-extrabold text-slate-900">{k.totalLeads}</div>

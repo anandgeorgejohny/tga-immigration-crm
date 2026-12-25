@@ -1,13 +1,33 @@
 import { handleStaticFallback } from './staticDemoBackend';
+import type { Role } from './logic/permissions';
+
+export type { Role };
 
 export interface User {
   id: number;
   username: string;
-  role: 'sales_executive' | 'sales_manager' | 'sales_head' | 'operations_manager' | 'administrator';
+  role: Role;
   role_title: string;
   team: string;
   branch: string;
   avatar_code: string;
+}
+
+/**
+ * Case record shape (additive): program fields are optional so existing
+ * payloads without them remain valid. Program definitions live in
+ * ./logic/programs; permission scope in ./logic/permissions.
+ */
+export interface CaseRecord {
+  id: number;
+  case_code?: string;
+  client_name?: string;
+  status?: string;
+  program_code?: string;
+  program_stage?: string;
+  branch?: string;
+  priority?: string;
+  next_action?: string;
 }
 
 const TOKEN_KEY = 'tga_crm_token';
