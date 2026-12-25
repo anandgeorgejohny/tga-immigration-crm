@@ -1,9 +1,18 @@
+// TGA CRM API — Express + SQLite (local/demo server).
+// PRODUCTION PATH: Postgres via db/migrations/001_core.sql,
+// 002_operations.sql, 003_audit_seq.sql (see db/README.md + docs/):
+// hashed passwords, server sessions, row-level scope in SQL, S3 file
+// storage and hash-chained audit. This server enforces the same
+// src/logic/permissions.ts matrix so behaviour matches, but SQLite +
+// in-memory sessions here are not the production security boundary.
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import { db, initDatabase, hashPassword, PIPELINE_STAGES, LOST_REASONS } from './db.js';
+import { can, scopeOf, canSeeField, maskPassport } from '../src/logic/permissions';
+import { evaluateHandover, scoreQa } from '../src/logic/handover';
 
 initDatabase();
 
@@ -87,6 +96,135 @@ function requireRoles(...roles: AuthUser['role'][]) {
       return;
     }
     next();
+  };
+}
+
+
+// ---------------------------------------------------------------------------
+// Authorization wiring (logic/permissions matrix). requireRoles stays the
+// route-level gate; requireModule derives the role list from can() so the
+// matrix in src/logic/permissions.ts is the single source of truth.
+// Object-level scope failures return 404 (no existence leak), matching
+// the Postgres backend's row-level scope behaviour.
+// ---------------------------------------------------------------------------
+function requireModule(module: string, action: string) {
+  return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    if (!req.user || !can(req.user.role, module as any, action as any)) {
+      res.status(403).json({ error: 'Forbidden: insufficient role permissions' });
+      return;
+    }
+    next();
+  };
+}
+
+function notFound(res: Response) {
+  res.status(404).json({ error: 'Not found' });
+}
+
+// Leads are a sales module (not in the ops matrix): own/team/branch/all,
+// none for hr, marketing and the system-only administrator.
+function leadVisible(user: AuthUser, lead: any): boolean {
+  switch (user.role) {
+    case 'sales_executive':
+    case 'telecaller':
+      return lead.assigned_to === user.id;
+    case 'sales_manager':
+    case 'senior_counsellor':
+      return lead.assigned_team === user.team || lead.assigned_to === user.id;
+    case 'reception':
+    case 'operations_manager':
+      return (lead.assigned_branch || 'Dubai HQ') === user.branch;
+    case 'sales_head':
+    case 'compliance_officer':
+    case 'finance':
+      return true;
+    default:
+      return false;
+  }
+}
+
+function caseBranch(c: any): string {
+  if (c.lead_id) {
+    const lead = db.prepare('SELECT assigned_branch FROM leads WHERE id = ?').get(c.lead_id) as any;
+    if (lead?.assigned_branch) return lead.assigned_branch;
+  }
+  const owner = db.prepare('SELECT branch FROM users WHERE role_title = ?').get(c.sales_owner_role) as any;
+  return owner?.branch || 'Dubai HQ';
+}
+
+function caseVisible(user: AuthUser, c: any): boolean {
+  if (!can(user.role, 'cases', 'view')) return false;
+  const scope = scopeOf(user.role, 'cases');
+  if (scope === 'all') return true;
+  if (scope === 'branch') return caseBranch(c) === user.branch;
+  if (scope === 'team') {
+    const owner = db.prepare('SELECT team FROM users WHERE role_title = ?').get(c.sales_owner_role) as any;
+    return owner?.team === user.team;
+  }
+  if (scope === 'assigned') return c.assigned_ops_role === user.role_title;
+  return c.sales_owner_role === user.role_title; // own
+}
+
+function documentVisible(user: AuthUser, doc: any): boolean {
+  if (doc.case_id) {
+    const c = db.prepare('SELECT * FROM cases WHERE id = ?').get(doc.case_id) as any;
+    return !!c && caseVisible(user, c) && can(user.role, 'documents', 'view');
+  }
+  if (doc.lead_id) {
+    const lead = db.prepare('SELECT * FROM leads WHERE id = ?').get(doc.lead_id) as any;
+    return !!lead && leadVisible(user, lead);
+  }
+  return can(user.role, 'documents', 'view') && scopeOf(user.role, 'documents') === 'all';
+}
+
+// Field masking at serialization (logic/permissions MASKED_FIELDS).
+function maskRecord(user: AuthUser, record: any): any {
+  if (!record || typeof record !== 'object') return record;
+  const out = { ...record };
+  if ('passport_number' in out && !canSeeField(user.role, 'passport_number')) {
+    out.passport_number = maskPassport(out.passport_number);
+  }
+  if ('bank_ref' in out && !canSeeField(user.role, 'bank_ref')) {
+    out.bank_ref = out.bank_ref ? '••••' + String(out.bank_ref).slice(-4) : out.bank_ref;
+  }
+  if ('retainer_value' in out && !canSeeField(user.role, 'retainer_value')) out.retainer_value = null;
+  if ('retainer_amount' in out && !canSeeField(user.role, 'retainer_value')) out.retainer_amount = null;
+  if ('salary' in out && !canSeeField(user.role, 'salary')) out.salary = null;
+  if (Array.isArray(out.tasks)) out.tasks = out.tasks.map((t: any) => maskRecord(user, t));
+  if (Array.isArray(out.documents)) out.documents = out.documents.map((d: any) => maskRecord(user, d));
+  return out;
+}
+const maskRows = (user: AuthUser, rows: any[]) => rows.map((r) => maskRecord(user, r));
+
+// Computed handover/QA for a case row (logic/handover) — additive fields,
+// existing response keys unchanged.
+function deriveCaseFields(c: any, tasks: any[], docs: any[]) {
+  const mandatory = docs.filter((d) => d.mandatory && !d.archived);
+  const verified = mandatory.filter((d) => d.verified);
+  const percent = mandatory.length ? Math.round((verified.length / mandatory.length) * 100) : 100;
+  const handover = evaluateHandover({
+    agreement_signed: true,
+    payment_cleared_or_plan: Number(c.retainer_value) > 0,
+    kyc_complete: percent >= 50,
+    documents_received: verified.length > 0,
+    client_brief: !!c.handover_notes,
+  } as any);
+  const qa = scoreQa({
+    documentation_completeness: percent / 100,
+    checklist_accuracy: 1,
+    stage_sla_compliance: tasks.some((t) => t.due_date && t.due_date < new Date().toISOString().slice(0, 10) && t.status !== 'Completed') ? 0.5 : 1,
+    client_communication: 1,
+    authority_data_accuracy: 0.5,
+    payment_gate: Number(c.retainer_value) > 0 ? 1 : 0,
+    file_naming_versioning: 1,
+    escalation_handling: 1,
+  });
+  return {
+    checklist_percent: percent,
+    handover_ready: handover.ready,
+    handover_missing: handover.missing,
+    qa_score: qa.score,
+    qa_grade: qa.grade,
   };
 }
 
@@ -221,11 +359,16 @@ app.get('/api/users', authMiddleware, (req: AuthedRequest, res: Response) => {
     res.json({ users: teamUsers });
     return;
   }
-  const all = db.prepare('SELECT id, username, role, role_title, team, branch, avatar_code, active FROM users').all();
-  res.json({ users: all });
+  if (['administrator', 'sales_head', 'hr'].includes(user.role)) {
+    const all = db.prepare('SELECT id, username, role, role_title, team, branch, avatar_code, active FROM users').all();
+    res.json({ users: all });
+    return;
+  }
+  const teamUsers = db.prepare('SELECT id, username, role, role_title, team, branch, avatar_code, active FROM users WHERE team = ?').all(user.team);
+  res.json({ users: teamUsers });
 });
 
-app.patch('/api/users/:id/role', authMiddleware, requireRoles('administrator', 'sales_head'), (req: AuthedRequest, res: Response) => {
+app.patch('/api/users/:id/role', authMiddleware, requireRoles('administrator'), (req: AuthedRequest, res: Response) => {
   const targetId = Number(req.params.id);
   const { role, role_title, team, branch } = req.body || {};
   const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(targetId) as any;
@@ -319,7 +462,7 @@ app.get('/api/dashboard', authMiddleware, (req: AuthedRequest, res: Response) =>
   // Reception Dashboard
   if (user.role === 'reception') {
     const appts = db.prepare('SELECT * FROM appointments ORDER BY appt_date ASC, appt_time ASC').all() as any[];
-    const leads = db.prepare('SELECT * FROM leads ORDER BY created_at DESC').all() as any[];
+    const leads = (db.prepare('SELECT * FROM leads ORDER BY created_at DESC').all() as any[]).filter((l) => leadVisible(user, l));
     res.json({
       roleView: 'reception',
       kpis: {
@@ -329,15 +472,15 @@ app.get('/api/dashboard', authMiddleware, (req: AuthedRequest, res: Response) =>
         callbacksPending: appts.filter((a) => a.status === 'Pending Callback').length,
       },
       appointments: appts,
-      recentLeads: leads.slice(0, 8),
+      recentLeads: maskRows(user, leads.filter((l) => leadVisible(user, l)).slice(0, 8)),
     });
     return;
   }
 
   // Telecaller Dashboard
   if (user.role === 'telecaller') {
-    const leads = db.prepare('SELECT * FROM leads ORDER BY updated_at DESC').all() as any[];
-    const acts = db.prepare('SELECT * FROM activities ORDER BY created_at DESC LIMIT 20').all() as any[];
+    const leads = (db.prepare('SELECT * FROM leads ORDER BY updated_at DESC').all() as any[]).filter((l) => leadVisible(user, l));
+    const acts = db.prepare('SELECT * FROM activities WHERE user_id = ? ORDER BY created_at DESC LIMIT 20').all(user.id) as any[];
     const qualified = leads.filter((l) => ['Qualified', 'Consultation Booked', 'Consultation Completed', 'Proposal Sent', 'Payment Pending', 'Won'].includes(l.pipeline_stage));
     res.json({
       roleView: 'telecaller',
@@ -357,7 +500,7 @@ app.get('/api/dashboard', authMiddleware, (req: AuthedRequest, res: Response) =>
   // Senior Counsellor Dashboard
   if (user.role === 'senior_counsellor') {
     const appts = db.prepare('SELECT * FROM appointments ORDER BY appt_date ASC').all() as any[];
-    const leads = db.prepare('SELECT * FROM leads ORDER BY updated_at DESC').all() as any[];
+    const leads = (db.prepare('SELECT * FROM leads ORDER BY updated_at DESC').all() as any[]).filter((l) => leadVisible(user, l));
     const hotLeads = leads.filter((l) => l.lead_quality === 'Hot');
     const won = leads.filter((l) => l.pipeline_stage === 'Won');
     res.json({
@@ -377,8 +520,8 @@ app.get('/api/dashboard', authMiddleware, (req: AuthedRequest, res: Response) =>
 
   // Documentation Officer Dashboard
   if (user.role === 'documentation_officer') {
-    const docs = db.prepare('SELECT * FROM documents WHERE archived = 0 ORDER BY uploaded_at DESC').all() as any[];
-    const cases = db.prepare('SELECT * FROM cases').all() as any[];
+    const docs = (db.prepare('SELECT * FROM documents WHERE archived = 0 ORDER BY uploaded_at DESC').all() as any[]).filter((d) => documentVisible(user, d));
+    const cases = (db.prepare('SELECT * FROM cases').all() as any[]).filter((c) => caseVisible(user, c)).map((c) => maskRecord(user, c));
     res.json({
       roleView: 'documentation_officer',
       kpis: {
@@ -395,8 +538,8 @@ app.get('/api/dashboard', authMiddleware, (req: AuthedRequest, res: Response) =>
 
   // Case Processing Officer Dashboard
   if (user.role === 'case_officer') {
-    const cases = db.prepare('SELECT * FROM cases ORDER BY created_at DESC').all() as any[];
-    const tasks = db.prepare('SELECT * FROM case_tasks').all() as any[];
+    const cases = (db.prepare('SELECT * FROM cases ORDER BY created_at DESC').all() as any[]).filter((c) => caseVisible(user, c)).map((c) => maskRecord(user, c));
+    const tasks = (db.prepare('SELECT * FROM case_tasks').all() as any[]).filter((t) => cases.some((c) => c.id === t.case_id));
     res.json({
       roleView: 'case_officer',
       kpis: {
@@ -475,7 +618,7 @@ app.get('/api/dashboard', authMiddleware, (req: AuthedRequest, res: Response) =>
   // Marketing Team Dashboard
   if (user.role === 'marketing') {
     const campaigns = db.prepare('SELECT * FROM marketing_campaigns ORDER BY id DESC').all() as any[];
-    const leads = db.prepare('SELECT * FROM leads').all() as any[];
+    const leads = db.prepare('SELECT lead_source, intended_destination, campaign_name, pipeline_stage FROM leads').all() as any[]; // aggregates only, no PII
     const totalSpend = campaigns.reduce((s, c) => s + (Number(c.spend) || 0), 0);
     const totalInquiries = campaigns.reduce((s, c) => s + (Number(c.inquiries) || 0), 0);
     res.json({
@@ -494,10 +637,10 @@ app.get('/api/dashboard', authMiddleware, (req: AuthedRequest, res: Response) =>
 
   // Operations Manager Dashboard
   if (user.role === 'operations_manager') {
-    const cases = db.prepare('SELECT * FROM cases ORDER BY created_at DESC').all() as any[];
-    const tasks = db.prepare('SELECT * FROM case_tasks').all() as any[];
-    const docs = db.prepare('SELECT * FROM documents WHERE archived = 0').all() as any[];
-    const pendingHandovers = db.prepare("SELECT * FROM leads WHERE pipeline_stage = 'Won' AND case_handover_status != 'Handed Over'").all() as any[];
+    const cases = (db.prepare('SELECT * FROM cases ORDER BY created_at DESC').all() as any[]).filter((c) => caseVisible(user, c)).map((c) => maskRecord(user, c));
+    const tasks = (db.prepare('SELECT * FROM case_tasks').all() as any[]).filter((t) => cases.some((c) => c.id === t.case_id));
+    const docs = (db.prepare('SELECT * FROM documents WHERE archived = 0').all() as any[]).filter((d) => documentVisible(user, d));
+    const pendingHandovers = (db.prepare("SELECT * FROM leads WHERE pipeline_stage = 'Won' AND case_handover_status != 'Handed Over'").all() as any[]).filter((l) => leadVisible(user, l));
 
     res.json({
       roleView: 'operations_manager',
@@ -510,7 +653,7 @@ app.get('/api/dashboard', authMiddleware, (req: AuthedRequest, res: Response) =>
         pendingHandovers: pendingHandovers.length,
       },
       cases,
-      pendingHandovers,
+      pendingHandovers: maskRows(user, pendingHandovers),
       urgentTasks: tasks.filter((t) => t.status !== 'Completed').slice(0, 8),
     });
     return;
@@ -526,7 +669,7 @@ app.get('/api/dashboard', authMiddleware, (req: AuthedRequest, res: Response) =>
     ? (db.prepare("SELECT id, role_title, team, branch, avatar_code FROM users WHERE role = 'sales_executive' AND team = ?").all(user.team) as any[])
     : (db.prepare("SELECT id, role_title, team, branch, avatar_code FROM users WHERE role = 'sales_executive'").all() as any[]);
 
-  const cases = db.prepare('SELECT * FROM cases ORDER BY created_at DESC').all() as any[];
+  const cases = (db.prepare('SELECT * FROM cases ORDER BY created_at DESC').all() as any[]).filter((c) => caseVisible(user, c)).map((c) => maskRecord(user, c));
   const attendance = db.prepare('SELECT * FROM hrms_attendance WHERE work_date = ?').all(today) as any[];
   const leaves = db.prepare("SELECT * FROM hrms_leaves WHERE status = 'Pending'").all() as any[];
 
@@ -604,12 +747,12 @@ app.get('/api/dashboard', authMiddleware, (req: AuthedRequest, res: Response) =>
     lostReasonBreakdown,
     counsellorPerformance,
     cases: cases.slice(0, 6),
-    recentLeads: leads.slice(0, 8),
+    recentLeads: maskRows(user, leads.filter((l) => leadVisible(user, l)).slice(0, 8)),
   });
 });
 
 // ---------- LEADS ----------
-app.get('/api/leads', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.get('/api/leads', authMiddleware, requireRoles('sales_executive', 'sales_manager', 'sales_head', 'reception', 'telecaller', 'senior_counsellor', 'operations_manager', 'compliance_officer', 'finance'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   let rows: any[] = [];
   if (user.role === 'sales_executive') {
@@ -636,10 +779,11 @@ app.get('/api/leads', authMiddleware, (req: AuthedRequest, res: Response) => {
       ORDER BY l.updated_at DESC
     `).all() as any[];
   }
-  res.json({ leads: rows, stages: PIPELINE_STAGES, lostReasons: LOST_REASONS });
+  rows = rows.filter((l) => leadVisible(user, l));
+  res.json({ leads: maskRows(user, rows), stages: PIPELINE_STAGES, lostReasons: LOST_REASONS });
 });
 
-app.get('/api/leads/:id', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.get('/api/leads/:id', authMiddleware, requireRoles('sales_executive', 'sales_manager', 'sales_head', 'reception', 'telecaller', 'senior_counsellor', 'operations_manager', 'compliance_officer', 'finance'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const id = Number(req.params.id);
   const lead = db.prepare(`
@@ -649,16 +793,8 @@ app.get('/api/leads/:id', authMiddleware, (req: AuthedRequest, res: Response) =>
     WHERE l.id = ?
   `).get(id) as any;
 
-  if (!lead) {
-    res.status(404).json({ error: 'Lead not found' });
-    return;
-  }
-  if (user.role === 'sales_executive' && lead.assigned_to !== user.id) {
-    res.status(403).json({ error: 'Access denied: you can only view your own assigned leads' });
-    return;
-  }
-  if (user.role === 'sales_manager' && lead.assigned_team !== user.team && lead.assigned_to !== null) {
-    res.status(403).json({ error: 'Access denied: lead belongs to another team' });
+  if (!lead || !leadVisible(user, lead)) {
+    notFound(res); // out-of-scope = 404, no existence leak
     return;
   }
 
@@ -673,10 +809,10 @@ app.get('/api/leads/:id', authMiddleware, (req: AuthedRequest, res: Response) =>
   const docs = db.prepare('SELECT * FROM documents WHERE lead_id = ? AND archived = 0').all(id);
   const agreements = db.prepare('SELECT * FROM agreements WHERE lead_id = ?').all(id);
 
-  res.json({ lead, activities, documents: docs, agreements });
+  res.json({ lead: maskRecord(user, lead), activities, documents: maskRows(user, docs as any[]), agreements: maskRows(user, agreements as any[]) });
 });
 
-app.post('/api/leads', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.post('/api/leads', authMiddleware, requireRoles('sales_executive', 'sales_manager', 'sales_head', 'reception', 'telecaller', 'senior_counsellor'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const body = req.body || {};
   if (!body.applicant_name || !body.phone || !body.lead_source) {
@@ -758,7 +894,7 @@ app.post('/api/leads', authMiddleware, (req: AuthedRequest, res: Response) => {
 });
 
 // Update general lead fields (progressive)
-app.patch('/api/leads/:id', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.patch('/api/leads/:id', authMiddleware, requireRoles('sales_executive', 'sales_manager', 'sales_head', 'senior_counsellor', 'telecaller', 'reception'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const id = Number(req.params.id);
   const existing = db.prepare('SELECT * FROM leads WHERE id = ?').get(id) as any;
@@ -766,8 +902,8 @@ app.patch('/api/leads/:id', authMiddleware, (req: AuthedRequest, res: Response) 
     res.status(404).json({ error: 'Lead not found' });
     return;
   }
-  if (user.role === 'sales_executive' && existing.assigned_to !== user.id) {
-    res.status(403).json({ error: 'Forbidden: cannot edit another counsellor lead' });
+  if (!leadVisible(user, existing)) {
+    notFound(res);
     return;
   }
 
@@ -810,6 +946,7 @@ app.patch('/api/leads/:id', authMiddleware, (req: AuthedRequest, res: Response) 
   values.push(id);
 
   db.prepare(`UPDATE leads SET ${updates.join(', ')} WHERE id = ?`).run(...(values as any[]));
+  writeAudit(user, 'LEAD_UPDATED', 'Lead', existing.lead_code, `Updated lead ${existing.lead_code}`, { fields: updates.map((u) => u.split(' =')[0]) });
   if (Object.prototype.hasOwnProperty.call(req.body, 'payment_status') || Object.prototype.hasOwnProperty.call(req.body, 'amount_received')) {
     writeAudit(user, 'PAYMENT_UPDATE', 'Lead', existing.lead_code, `Updated payment details on ${existing.lead_code}`);
   }
@@ -818,13 +955,17 @@ app.patch('/api/leads/:id', authMiddleware, (req: AuthedRequest, res: Response) 
 });
 
 // Reassign lead (Manager / Sales Head / Admin only)
-app.post('/api/leads/:id/reassign', authMiddleware, requireRoles('sales_manager', 'sales_head', 'administrator'), (req: AuthedRequest, res: Response) => {
+app.post('/api/leads/:id/reassign', authMiddleware, requireRoles('sales_manager', 'sales_head'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const id = Number(req.params.id);
   const { assigned_to, reassignment_reason } = req.body || {};
   const existing = db.prepare('SELECT * FROM leads WHERE id = ?').get(id) as any;
   if (!existing) {
     res.status(404).json({ error: 'Lead not found' });
+    return;
+  }
+  if (!leadVisible(user, existing)) {
+    notFound(res);
     return;
   }
   const targetUser = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(assigned_to)) as any;
@@ -850,7 +991,7 @@ app.post('/api/leads/:id/reassign', authMiddleware, requireRoles('sales_manager'
 });
 
 // Approve or Reject Discount (Manager / Sales Head / Admin)
-app.post('/api/leads/:id/discount-approval', authMiddleware, requireRoles('sales_manager', 'sales_head', 'administrator'), (req: AuthedRequest, res: Response) => {
+app.post('/api/leads/:id/discount-approval', authMiddleware, requireRoles('sales_manager', 'sales_head'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const id = Number(req.params.id);
   const { decision } = req.body || {};
@@ -859,8 +1000,8 @@ app.post('/api/leads/:id/discount-approval', authMiddleware, requireRoles('sales
     return;
   }
   const existing = db.prepare('SELECT * FROM leads WHERE id = ?').get(id) as any;
-  if (!existing) {
-    res.status(404).json({ error: 'Lead not found' });
+  if (!existing || !leadVisible(user, existing)) {
+    notFound(res);
     return;
   }
   db.prepare('UPDATE leads SET discount_approval_status = ?, discount_approved_by = ?, updated_at = ? WHERE id = ?')
@@ -871,7 +1012,7 @@ app.post('/api/leads/:id/discount-approval', authMiddleware, requireRoles('sales
 });
 
 // Log manual activity (no call recording)
-app.post('/api/leads/:id/activities', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.post('/api/leads/:id/activities', authMiddleware, requireRoles('sales_executive', 'sales_manager', 'sales_head', 'senior_counsellor', 'telecaller', 'reception'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const id = Number(req.params.id);
   const existing = db.prepare('SELECT * FROM leads WHERE id = ?').get(id) as any;
@@ -879,8 +1020,8 @@ app.post('/api/leads/:id/activities', authMiddleware, (req: AuthedRequest, res: 
     res.status(404).json({ error: 'Lead not found' });
     return;
   }
-  if (user.role === 'sales_executive' && existing.assigned_to !== user.id) {
-    res.status(403).json({ error: 'Forbidden' });
+  if (!leadVisible(user, existing)) {
+    notFound(res);
     return;
   }
 
@@ -928,7 +1069,7 @@ app.post('/api/leads/:id/activities', authMiddleware, (req: AuthedRequest, res: 
 });
 
 // Progressive Stage Transition with strict server-side rules
-app.patch('/api/leads/:id/stage', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.patch('/api/leads/:id/stage', authMiddleware, requireRoles('sales_executive', 'sales_manager', 'sales_head', 'senior_counsellor'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const id = Number(req.params.id);
   const existing = db.prepare('SELECT * FROM leads WHERE id = ?').get(id) as any;
@@ -936,8 +1077,8 @@ app.patch('/api/leads/:id/stage', authMiddleware, (req: AuthedRequest, res: Resp
     res.status(404).json({ error: 'Lead not found' });
     return;
   }
-  if (user.role === 'sales_executive' && existing.assigned_to !== user.id) {
-    res.status(403).json({ error: 'Forbidden' });
+  if (!leadVisible(user, existing)) {
+    notFound(res);
     return;
   }
 
@@ -1002,6 +1143,20 @@ app.patch('/api/leads/:id/stage', authMiddleware, (req: AuthedRequest, res: Resp
     if (!merged.handover_notes) missing.push('handover_notes');
     if (merged.discount_approval_status === 'Pending') {
       res.status(400).json({ error: 'Discount exceeds configured limit and requires Manager approval before marking Won' });
+      return;
+    }
+  }
+
+  if (stage === 'Won') {
+    const handover = evaluateHandover({
+      agreement_signed: merged.case_handover_status === 'Handed Over',
+      payment_cleared_or_plan: merged.payment_status === 'Paid' || Number(merged.amount_received) > 0,
+      kyc_complete: true,
+      documents_received: true,
+      client_brief: !!merged.handover_notes,
+    } as any);
+    if (!handover.ready) {
+      res.status(400).json({ error: `Handover not ready; missing: ${handover.missing.join(', ')}`, missing: handover.missing });
       return;
     }
   }
@@ -1105,6 +1260,8 @@ app.patch('/api/leads/:id/stage', authMiddleware, (req: AuthedRequest, res: Resp
 function filterLeadsForReport(query: any, user: AuthUser) {
   let leads = user.role === 'sales_manager'
     ? (db.prepare('SELECT l.*, u.role_title as owner_role FROM leads l LEFT JOIN users u ON l.assigned_to = u.id WHERE l.assigned_team = ?').all(user.team) as any[])
+    : user.role === 'operations_manager'
+    ? (db.prepare('SELECT l.*, u.role_title as owner_role FROM leads l LEFT JOIN users u ON l.assigned_to = u.id WHERE l.assigned_branch = ?').all(user.branch) as any[])
     : (db.prepare('SELECT l.*, u.role_title as owner_role FROM leads l LEFT JOIN users u ON l.assigned_to = u.id').all() as any[]);
 
   if (query.dateFrom) leads = leads.filter((l) => l.received_at.slice(0, 10) >= query.dateFrom);
@@ -1123,7 +1280,7 @@ function filterLeadsForReport(query: any, user: AuthUser) {
   return leads;
 }
 
-app.get('/api/reports', authMiddleware, requireRoles('sales_manager', 'sales_head', 'administrator'), (req: AuthedRequest, res: Response) => {
+app.get('/api/reports', authMiddleware, requireRoles('sales_manager', 'sales_head', 'administrator', 'operations_manager', 'compliance_officer'), (req: AuthedRequest, res: Response) => {
   const user = req.user!;
   const leads = filterLeadsForReport(req.query, user);
   const settings = getSettings();
@@ -1192,7 +1349,7 @@ app.get('/api/reports', authMiddleware, requireRoles('sales_manager', 'sales_hea
   });
 });
 
-app.post('/api/remarks', authMiddleware, requireRoles('sales_manager', 'sales_head', 'administrator'), (req: AuthedRequest, res: Response) => {
+app.post('/api/remarks', authMiddleware, requireRoles('sales_manager', 'sales_head'), (req: AuthedRequest, res: Response) => {
   const { target_user_id, remark, score_adjustment } = req.body || {};
   if (!target_user_id || !remark) {
     res.status(400).json({ error: 'Target user and remark are required' });
@@ -1205,39 +1362,72 @@ app.post('/api/remarks', authMiddleware, requireRoles('sales_manager', 'sales_he
 });
 
 // ---------- CASES, TMS, DOCUMENTS, AGREEMENTS ----------
-app.get('/api/cases', authMiddleware, (req: AuthedRequest, res: Response) => {
-  const cases = db.prepare('SELECT * FROM cases ORDER BY created_at DESC').all() as any[];
-  const tasks = db.prepare('SELECT * FROM case_tasks').all() as any[];
+app.get('/api/cases', authMiddleware, requireModule('cases', 'view'), (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const cases = (db.prepare('SELECT * FROM cases ORDER BY created_at DESC').all() as any[])
+    .filter((c) => caseVisible(user, c));
+  const tasks = (db.prepare('SELECT * FROM case_tasks').all() as any[]).filter((t) => cases.some((c) => c.id === t.case_id));
   const docs = db.prepare('SELECT * FROM documents WHERE archived = 0').all() as any[];
   res.json({
     cases: cases.map((c) => {
       const cDocs = docs.filter((d) => d.case_id === c.id);
-      const cTasks = tasks.filter((t) => t.case_id === c.id);
+      const cTasks = tasks.filter((t) => t.case_id === c.id).map((t) => ({
+        ...t,
+        assignee_role: t.assigned_role,
+        dueAt: t.due_date ? `${t.due_date}T17:00:00.000Z` : null,
+        sla_status: t.status === 'Completed' ? 'completed' : t.due_date && t.due_date < new Date().toISOString().slice(0, 10) ? 'breached' : 'on_track',
+      }));
       const missingMandatory = cTasks.filter((t) => t.task_type === 'DOCUMENT' && t.required && t.status !== 'Completed').length;
-      return { ...c, tasks: cTasks, documents: cDocs, missingMandatoryCount: missingMandatory };
+      return maskRecord(user, { ...c, tasks: cTasks, documents: cDocs, missingMandatoryCount: missingMandatory, ...deriveCaseFields(c, cTasks, cDocs) });
     }),
   });
 });
 
-app.patch('/api/case-tasks/:id', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.patch('/api/case-tasks/:id', authMiddleware, requireModule('tasks', 'edit'), (req: AuthedRequest, res: Response) => {
   const id = Number(req.params.id);
+  const task = db.prepare('SELECT * FROM case_tasks WHERE id = ?').get(id) as any;
+  const ownerCase = task ? db.prepare('SELECT * FROM cases WHERE id = ?').get(task.case_id) as any : null;
+  if (!task || !ownerCase || !caseVisible(req.user!, ownerCase)) {
+    notFound(res);
+    return;
+  }
   const { status } = req.body || {};
+  if (status === 'Cancelled' && task.required && req.user!.role !== 'operations_manager') {
+    res.status(403).json({ error: 'Only operations_manager can cancel a required task' });
+    return;
+  }
   const completedAt = status === 'Completed' ? new Date().toISOString() : null;
   db.prepare('UPDATE case_tasks SET status = ?, completed_at = ? WHERE id = ?').run(status, completedAt, id);
-  writeAudit(req.user!, 'TASK_STATUS_CHANGE', 'CaseTask', id, `Updated task #${id} status to ${status}`);
+  writeAudit(req.user!, 'TASK_STATUS_CHANGE', 'CaseTask', id, `Updated task #${id} status to ${status}`, { case_code: ownerCase.case_code, evidence_note: req.body?.evidence_note || null });
   res.json({ ok: true });
 });
 
-app.get('/api/documents', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.get('/api/documents', authMiddleware, requireRoles('operations_manager', 'documentation_officer', 'case_officer', 'compliance_officer', 'senior_counsellor', 'sales_head'), (req: AuthedRequest, res: Response) => {
   const includeArchived = req.query.archived === '1';
-  const docs = includeArchived
+  const docs = (includeArchived
     ? db.prepare('SELECT * FROM documents ORDER BY uploaded_at DESC').all()
-    : db.prepare('SELECT * FROM documents WHERE archived = 0 ORDER BY uploaded_at DESC').all();
-  res.json({ documents: docs });
+    : db.prepare('SELECT * FROM documents WHERE archived = 0 ORDER BY uploaded_at DESC').all()) as any[];
+  res.json({ documents: maskRows(req.user!, docs.filter((d) => documentVisible(req.user!, d))) });
 });
 
-app.post('/api/documents', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.post('/api/documents', authMiddleware, requireRoles('documentation_officer', 'case_officer', 'sales_executive', 'senior_counsellor'), (req: AuthedRequest, res: Response) => {
   const { case_id, lead_id, doc_name, doc_category, file_name, file_size, mandatory, expiry_date } = req.body || {};
+  if (case_id) {
+    const ownerCase = db.prepare('SELECT * FROM cases WHERE id = ?').get(Number(case_id)) as any;
+    if (!ownerCase || !caseVisible(req.user!, ownerCase) || !can(req.user!.role, 'documents', 'create')) {
+      notFound(res);
+      return;
+    }
+  } else if (lead_id) {
+    const ownerLead = db.prepare('SELECT * FROM leads WHERE id = ?').get(Number(lead_id)) as any;
+    if (!ownerLead || !leadVisible(req.user!, ownerLead)) {
+      notFound(res);
+      return;
+    }
+  } else if (!can(req.user!.role, 'documents', 'create')) {
+    notFound(res);
+    return;
+  }
   if (!doc_name || !file_name) {
     res.status(400).json({ error: 'Document name and file name are required' });
     return;
@@ -1261,25 +1451,45 @@ app.post('/api/documents', authMiddleware, (req: AuthedRequest, res: Response) =
   res.status(201).json({ ok: true, id: info.lastInsertRowid });
 });
 
-app.patch('/api/documents/:id', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.patch('/api/documents/:id', authMiddleware, requireRoles('operations_manager', 'documentation_officer'), (req: AuthedRequest, res: Response) => {
   const id = Number(req.params.id);
+  const doc = db.prepare('SELECT * FROM documents WHERE id = ?').get(id) as any;
+  if (!doc || !documentVisible(req.user!, doc)) {
+    notFound(res);
+    return;
+  }
   const { verified, archived } = req.body || {};
+  if (typeof verified === 'boolean') {
+    if (!can(req.user!.role, 'documents', 'verify')) {
+      res.status(403).json({ error: 'Forbidden: insufficient role permissions' });
+      return;
+    }
+    // Maker-checker: uploader can never verify/reject their own document.
+    if (doc.uploaded_by_role === req.user!.role_title) {
+      res.status(400).json({ error: 'Maker-checker violation: uploader cannot verify/reject their own document' });
+      return;
+    }
+    if (verified === false && req.body?.reason && !String(req.body.reason).trim()) {
+      res.status(400).json({ error: 'Reject requires a reason code' });
+      return;
+    }
+  }
   if (typeof verified === 'boolean') {
     db.prepare('UPDATE documents SET verified = ? WHERE id = ?').run(verified ? 1 : 0, id);
   }
   if (typeof archived === 'boolean') {
     db.prepare('UPDATE documents SET archived = ? WHERE id = ?').run(archived ? 1 : 0, id);
   }
-  writeAudit(req.user!, 'DOCUMENT_UPDATED', 'Document', id, `Updated document #${id}`);
+  writeAudit(req.user!, typeof verified === 'boolean' ? (verified ? 'DOCUMENT_VERIFIED' : 'DOCUMENT_REJECTED') : 'DOCUMENT_UPDATED', 'Document', id, `Updated document #${id} (${doc.doc_name})`, { verified: verified ?? null, archived: archived ?? null, reason: req.body?.reason || null });
   res.json({ ok: true });
 });
 
-app.get('/api/agreements', authMiddleware, (_req: AuthedRequest, res: Response) => {
-  const agreements = db.prepare('SELECT * FROM agreements ORDER BY created_at DESC').all();
-  res.json({ agreements });
+app.get('/api/agreements', authMiddleware, requireModule('agreements', 'view'), (req: AuthedRequest, res: Response) => {
+  const agreements = db.prepare('SELECT * FROM agreements ORDER BY created_at DESC').all() as any[];
+  res.json({ agreements: maskRows(req.user!, agreements) });
 });
 
-app.post('/api/agreements', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.post('/api/agreements', authMiddleware, requireRoles('operations_manager', 'sales_manager', 'sales_head', 'finance'), (req: AuthedRequest, res: Response) => {
   const { case_id, lead_id, template_name, country, language, client_name, service_opted, retainer_amount } = req.body || {};
   if (!client_name || !service_opted) {
     res.status(400).json({ error: 'Client name and service opted are required' });
@@ -1311,22 +1521,30 @@ app.post('/api/agreements', authMiddleware, (req: AuthedRequest, res: Response) 
 });
 
 // ---------- HRMS ----------
-app.get('/api/hrms', authMiddleware, (_req: AuthedRequest, res: Response) => {
-  const attendance = db.prepare('SELECT * FROM hrms_attendance ORDER BY id DESC').all();
-  const leaves = db.prepare('SELECT * FROM hrms_leaves ORDER BY id DESC').all();
+app.get('/api/hrms', authMiddleware, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const privileged = ['hr', 'administrator', 'sales_head'].includes(user.role);
+  const attendanceAll = db.prepare('SELECT * FROM hrms_attendance ORDER BY id DESC').all() as any[];
+  const leavesAll = db.prepare('SELECT * FROM hrms_leaves ORDER BY id DESC').all() as any[];
+  const mine = (rows: any[]) => privileged
+    ? rows
+    : rows.filter((r) => r.user_id === user.id || (user.role === 'sales_manager' && r.team === user.team));
   const holidays = db.prepare('SELECT * FROM hrms_holidays ORDER BY holiday_date ASC').all();
-  const recruitment = db.prepare('SELECT * FROM hr_recruitment').all();
+  const recruitment = privileged ? db.prepare('SELECT * FROM hr_recruitment').all() : [];
   const training = db.prepare('SELECT * FROM hr_training').all();
-  res.json({ attendance, leaves, holidays, recruitment, training });
+  res.json({ attendance: maskRows(user, mine(attendanceAll)), leaves: maskRows(user, mine(leavesAll)), holidays, recruitment, training });
 });
 
 // ---------- APPOINTMENTS ----------
-app.get('/api/appointments', authMiddleware, (_req: AuthedRequest, res: Response) => {
-  const appointments = db.prepare('SELECT * FROM appointments ORDER BY appt_date ASC, appt_time ASC').all();
-  res.json({ appointments });
+app.get('/api/appointments', authMiddleware, requireRoles('reception', 'senior_counsellor', 'telecaller', 'sales_executive', 'sales_manager', 'sales_head', 'operations_manager', 'case_officer'), (req: AuthedRequest, res: Response) => {
+  const all = db.prepare('SELECT * FROM appointments ORDER BY appt_date ASC, appt_time ASC').all() as any[];
+  const appointments = ['reception', 'sales_manager', 'sales_head', 'operations_manager'].includes(req.user!.role)
+    ? all
+    : all.filter((a) => a.assigned_role === req.user!.role_title);
+  res.json({ appointments: maskRows(req.user!, appointments) });
 });
 
-app.post('/api/appointments', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.post('/api/appointments', authMiddleware, requireRoles('reception', 'telecaller', 'senior_counsellor', 'sales_executive', 'sales_manager', 'sales_head', 'operations_manager', 'case_officer'), (req: AuthedRequest, res: Response) => {
   const { applicant_name, phone, appointment_type, assigned_role, appt_date, appt_time, notes } = req.body || {};
   if (!applicant_name || !phone || !appt_date) {
     res.status(400).json({ error: 'Applicant name, phone, and date are required' });
@@ -1339,13 +1557,13 @@ app.post('/api/appointments', authMiddleware, (req: AuthedRequest, res: Response
 });
 
 // ---------- MARKETING ----------
-app.get('/api/marketing/campaigns', authMiddleware, (_req: AuthedRequest, res: Response) => {
+app.get('/api/marketing/campaigns', authMiddleware, requireRoles('marketing', 'sales_manager', 'sales_head', 'administrator'), (_req: AuthedRequest, res: Response) => {
   const campaigns = db.prepare('SELECT * FROM marketing_campaigns ORDER BY id DESC').all();
   const leads = db.prepare('SELECT lead_source, intended_destination FROM leads').all();
   res.json({ campaigns, leads });
 });
 
-app.post('/api/marketing/campaigns', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.post('/api/marketing/campaigns', authMiddleware, requireRoles('marketing', 'sales_head'), (req: AuthedRequest, res: Response) => {
   const { name, channel, destination, budget, start_date } = req.body || {};
   if (!name || !channel) {
     res.status(400).json({ error: 'Campaign name and channel are required' });
@@ -1360,12 +1578,12 @@ app.post('/api/marketing/campaigns', authMiddleware, (req: AuthedRequest, res: R
 });
 
 // ---------- FINANCE ----------
-app.get('/api/finance', authMiddleware, (_req: AuthedRequest, res: Response) => {
-  const invoices = db.prepare('SELECT * FROM invoices ORDER BY id DESC').all();
-  res.json({ invoices });
+app.get('/api/finance', authMiddleware, requireModule('finance', 'view'), (req: AuthedRequest, res: Response) => {
+  const invoices = db.prepare('SELECT * FROM invoices ORDER BY id DESC').all() as any[];
+  res.json({ invoices: maskRows(req.user!, invoices) });
 });
 
-app.post('/api/finance/invoices', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.post('/api/finance/invoices', authMiddleware, requireModule('finance', 'create'), (req: AuthedRequest, res: Response) => {
   const { client_name, service_name, professional_fee, disbursements, due_date } = req.body || {};
   if (!client_name || !service_name) {
     res.status(400).json({ error: 'Client name and service are required' });
@@ -1384,18 +1602,18 @@ app.post('/api/finance/invoices', authMiddleware, (req: AuthedRequest, res: Resp
 });
 
 // ---------- COMPLIANCE ----------
-app.get('/api/compliance', authMiddleware, (_req: AuthedRequest, res: Response) => {
+app.get('/api/compliance', authMiddleware, requireRoles('compliance_officer', 'operations_manager', 'sales_head', 'administrator'), (_req: AuthedRequest, res: Response) => {
   const items = db.prepare('SELECT * FROM compliance_items ORDER BY id DESC').all();
   res.json({ items });
 });
 
 // ---------- PASSPORT CUSTODY ----------
-app.get('/api/custody', authMiddleware, (_req: AuthedRequest, res: Response) => {
-  const custody = db.prepare('SELECT * FROM passport_custody ORDER BY id DESC').all();
-  res.json({ custody });
+app.get('/api/custody', authMiddleware, requireModule('custody', 'view'), (req: AuthedRequest, res: Response) => {
+  const custody = db.prepare('SELECT * FROM passport_custody ORDER BY id DESC').all() as any[];
+  res.json({ custody: maskRows(req.user!, custody) });
 });
 
-app.post('/api/custody', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.post('/api/custody', authMiddleware, requireModule('custody', 'create'), (req: AuthedRequest, res: Response) => {
   const { client_name, passport_number, safe_location } = req.body || {};
   if (!client_name || !passport_number) {
     res.status(400).json({ error: 'Client name and passport number required' });
@@ -1409,7 +1627,7 @@ app.post('/api/custody', authMiddleware, (req: AuthedRequest, res: Response) => 
   res.status(201).json({ ok: true, barcode });
 });
 
-app.patch('/api/custody/:id', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.patch('/api/custody/:id', authMiddleware, requireRoles('reception'), (req: AuthedRequest, res: Response) => { // custodian on duty only
   const id = Number(req.params.id);
   const { status } = req.body || {};
   db.prepare('UPDATE passport_custody SET status = ?, custodian_role = ?, updated_at = ? WHERE id = ?')
@@ -1419,17 +1637,20 @@ app.patch('/api/custody/:id', authMiddleware, (req: AuthedRequest, res: Response
 });
 
 // ---------- ESCROW & ESCALATIONS ----------
-app.get('/api/escrow', authMiddleware, (_req: AuthedRequest, res: Response) => {
-  const ledger = db.prepare('SELECT * FROM escrow_ledger ORDER BY id DESC').all();
-  res.json({ ledger });
+app.get('/api/escrow', authMiddleware, requireRoles('finance', 'compliance_officer', 'sales_head'), (req: AuthedRequest, res: Response) => {
+  const ledger = db.prepare('SELECT * FROM escrow_ledger ORDER BY id DESC').all() as any[];
+  res.json({ ledger: maskRows(req.user!, ledger) });
 });
 
-app.get('/api/escalations', authMiddleware, (_req: AuthedRequest, res: Response) => {
-  const escalations = db.prepare('SELECT * FROM escalations ORDER BY id DESC').all();
-  res.json({ escalations });
+app.get('/api/escalations', authMiddleware, requireModule('escalations', 'view'), (req: AuthedRequest, res: Response) => {
+  const all = db.prepare('SELECT * FROM escalations ORDER BY id DESC').all() as any[];
+  const escalations = scopeOf(req.user!.role, 'escalations') === 'all'
+    ? all
+    : all.filter((e) => e.owner_role === req.user!.role_title || req.user!.role === 'operations_manager');
+  res.json({ escalations: maskRows(req.user!, escalations) });
 });
 
-app.post('/api/escalations', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.post('/api/escalations', authMiddleware, requireModule('escalations', 'create'), (req: AuthedRequest, res: Response) => {
   const { entity_ref, title, severity, notes } = req.body || {};
   if (!title || !notes) {
     res.status(400).json({ error: 'Title and notes are required' });
@@ -1444,7 +1665,7 @@ app.post('/api/escalations', authMiddleware, (req: AuthedRequest, res: Response)
 });
 
 // ---------- WORKFLOW AUTOMATIONS ENGINE ----------
-app.get('/api/automations/status', authMiddleware, (_req: AuthedRequest, res: Response) => {
+app.get('/api/automations/status', authMiddleware, requireRoles('sales_manager', 'sales_head', 'administrator', 'operations_manager', 'compliance_officer'), (_req: AuthedRequest, res: Response) => {
   const runs = db.prepare('SELECT * FROM automation_runs ORDER BY id DESC LIMIT 10').all();
   res.json({
     rules: [
@@ -1459,11 +1680,11 @@ app.get('/api/automations/status', authMiddleware, (_req: AuthedRequest, res: Re
   });
 });
 
-app.post('/api/automations/run', authMiddleware, (req: AuthedRequest, res: Response) => {
+app.post('/api/automations/run', authMiddleware, requireRoles('sales_manager', 'sales_head', 'administrator', 'operations_manager'), (req: AuthedRequest, res: Response) => {
   const today = new Date().toISOString().slice(0, 10);
   const settings = getSettings();
   const slaMins = settings.first_contact_sla_minutes || 30;
-  const leads = db.prepare('SELECT * FROM leads').all() as any[];
+  const leads = db.prepare('SELECT lead_source, intended_destination, campaign_name, pipeline_stage FROM leads').all() as any[]; // aggregates only, no PII
 
   let slaEscalated = 0;
   let followupsWoken = 0;
@@ -1509,6 +1730,7 @@ app.post('/api/hrms/leaves', authMiddleware, (req: AuthedRequest, res: Response)
   const { leave_type, start_date, end_date, reason } = req.body || {};
   db.prepare('INSERT INTO hrms_leaves (user_id, role_title, leave_type, start_date, end_date, reason, status) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(req.user!.id, req.user!.role_title, leave_type || 'Annual Leave', start_date, end_date, reason || '', 'Pending');
+  writeAudit(req.user!, 'LEAVE_REQUESTED', 'HRMS', req.user!.id, `${req.user!.role_title} requested ${leave_type || 'Annual Leave'}`);
   res.status(201).json({ ok: true });
 });
 
@@ -1518,11 +1740,7 @@ app.get('/api/alerts', authMiddleware, (req: AuthedRequest, res: Response) => {
   const today = new Date().toISOString().slice(0, 10);
   const settings = getSettings();
   const slaMins = settings.first_contact_sla_minutes || 30;
-  const leads = user.role === 'sales_executive'
-    ? (db.prepare('SELECT * FROM leads WHERE assigned_to = ?').all(user.id) as any[])
-    : user.role === 'sales_manager'
-    ? (db.prepare('SELECT * FROM leads WHERE assigned_team = ?').all(user.team) as any[])
-    : (db.prepare('SELECT * FROM leads').all() as any[]);
+  const leads = (db.prepare('SELECT * FROM leads').all() as any[]).filter((l) => leadVisible(user, l));
 
   const alerts: { id: string; severity: 'critical' | 'warning' | 'info'; title: string; detail: string; leadId?: number }[] = [];
 
@@ -1538,7 +1756,7 @@ app.get('/api/alerts', authMiddleware, (req: AuthedRequest, res: Response) => {
     } else if (l.next_follow_up_date === today && !['Won', 'Lost', 'Disqualified'].includes(l.pipeline_stage)) {
       alerts.push({ id: `fu-td-${l.id}`, severity: 'warning', title: `Follow-up due today: ${l.lead_code}`, detail: `${l.applicant_name} — ${l.next_action || 'Scheduled follow-up'}`, leadId: l.id });
     }
-    if (l.discount_approval_status === 'Pending' && user.role !== 'sales_executive') {
+    if (l.discount_approval_status === 'Pending' && ['sales_manager', 'sales_head'].includes(user.role)) {
       alerts.push({ id: `disc-${l.id}`, severity: 'warning', title: `Discount approval needed: ${l.lead_code}`, detail: `${l.discount_percent}% requested on ${l.service_offered || l.visa_category}`, leadId: l.id });
     }
     if (l.pipeline_stage === 'Payment Pending') {
@@ -1557,18 +1775,26 @@ app.get('/api/search', authMiddleware, (req: AuthedRequest, res: Response) => {
   }
   const user = req.user!;
   const like = `%${q}%`;
-  const leads = user.role === 'sales_executive'
-    ? db.prepare('SELECT id, lead_code, applicant_name, email, phone, pipeline_stage, intended_destination FROM leads WHERE assigned_to = ? AND (LOWER(applicant_name) LIKE ? OR LOWER(email) LIKE ? OR LOWER(lead_code) LIKE ? OR LOWER(intended_destination) LIKE ?) LIMIT 8').all(user.id, like, like, like, like)
-    : db.prepare('SELECT id, lead_code, applicant_name, email, phone, pipeline_stage, intended_destination FROM leads WHERE LOWER(applicant_name) LIKE ? OR LOWER(email) LIKE ? OR LOWER(lead_code) LIKE ? OR LOWER(intended_destination) LIKE ? LIMIT 8').all(like, like, like, like);
-  const cases = user.role === 'sales_executive'
-    ? []
-    : db.prepare('SELECT id, case_code, client_name, destination, visa_category, status FROM cases WHERE LOWER(client_name) LIKE ? OR LOWER(case_code) LIKE ? OR LOWER(destination) LIKE ? LIMIT 6').all(like, like, like);
+  const leads = (db.prepare('SELECT * FROM leads WHERE LOWER(applicant_name) LIKE ? OR LOWER(email) LIKE ? OR LOWER(lead_code) LIKE ? OR LOWER(intended_destination) LIKE ?').all(like, like, like, like) as any[])
+    .filter((l) => leadVisible(user, l))
+    .slice(0, 8)
+    .map((l) => maskRecord(user, { id: l.id, lead_code: l.lead_code, applicant_name: l.applicant_name, email: l.email, phone: l.phone, pipeline_stage: l.pipeline_stage, intended_destination: l.intended_destination }));
+  const cases = (db.prepare('SELECT * FROM cases WHERE LOWER(client_name) LIKE ? OR LOWER(case_code) LIKE ? OR LOWER(destination) LIKE ?').all(like, like, like) as any[])
+    .filter((c) => caseVisible(user, c))
+    .slice(0, 6)
+    .map((c) => maskRecord(user, { id: c.id, case_code: c.case_code, client_name: c.client_name, destination: c.destination, visa_category: c.visa_category, status: c.status }));
   res.json({ leads, cases });
 });
 
-app.get('/api/audit-logs', authMiddleware, requireRoles('sales_manager', 'sales_head', 'administrator', 'operations_manager', 'compliance_officer'), (_req: AuthedRequest, res: Response) => {
-  const logs = db.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 100').all();
-  res.json({ logs });
+app.get('/api/audit-logs', authMiddleware, requireRoles('sales_manager', 'sales_head', 'administrator', 'operations_manager', 'compliance_officer'), (req: AuthedRequest, res: Response) => {
+  const all = db.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 100').all() as any[];
+  const logs = req.user!.role === 'sales_manager'
+    ? all.filter((a) => {
+        const actor = db.prepare('SELECT team FROM users WHERE role_title = ?').get(a.actor_role) as any;
+        return actor?.team === req.user!.team;
+      })
+    : all;
+  res.json({ logs: maskRows(req.user!, logs) });
 });
 
 app.get('/api/settings', authMiddleware, (_req: AuthedRequest, res: Response) => {

@@ -27,7 +27,8 @@ import {
   PassportCustodyView,
   EscalationDeskView,
 } from './components/DepartmentModulesView';
-import { QuickAccessDock } from './components/QuickAccessDock';
+import { QuickAccessDock, navAccessForRole } from './components/QuickAccessDock';
+import { can, scopeOf, type Scope } from './logic/permissions';
 import { AttendanceDockTile } from './components/AttendanceDockTile';
 import { useAttendanceAndPresence } from './hooks/useAttendanceAndPresence';
 
@@ -55,6 +56,85 @@ function useLiveDateTime() {
   });
 
   return `${formattedDate} • ${formattedTime} GST`;
+}
+
+/**
+ * Role-scope filtering for global search + alerts (logic only; the
+ * search modal and alerts dropdown UI are unchanged). Module access
+ * comes from navAccessForRole (single source, see QuickAccessDock);
+ * row scope from logic/permissions scopeOf. Roles without the module
+ * (e.g. hr/marketing for leads & cases) receive no records at all, so
+ * search/alerts cannot leak client PII beyond a role's modules.
+ * Server-side enforcement remains the real boundary; this keeps the
+ * shell honest against unscoped endpoints.
+ */
+function recordMatchesScope(record: any, scope: Scope | null, user: User): boolean {
+  if (!scope || scope === 'all') return true;
+  if (scope === 'own' || scope === 'assigned') {
+    const ownerIds = [
+      record.assigned_to, record.owner_id, record.assigned_user_id,
+      record.case_officer_id, record.documentation_officer_id,
+    ].filter((v) => v !== undefined && v !== null);
+    if (ownerIds.length > 0) return ownerIds.some((v) => Number(v) === user.id);
+    const ownerTitles = [record.assigned_ops_role, record.owner_role, record.sales_owner_role]
+      .filter((v) => typeof v === 'string' && v.length > 0);
+    if (ownerTitles.length > 0) return ownerTitles.includes(user.role_title);
+    return false; // fail closed: no ownership evidence on the record
+  }
+  if (scope === 'team') {
+    const teams = [record.team, record.owner_team, record.assigned_team]
+      .filter((v) => typeof v === 'string' && v.length > 0);
+    return teams.length === 0 || teams.includes(user.team);
+  }
+  // scope === 'branch'
+  const branches = [record.branch, record.owner_branch]
+    .filter((v) => typeof v === 'string' && v.length > 0);
+  return branches.length === 0 || branches.includes(user.branch);
+}
+
+/** Lead row scope per role (leads are not an ops-matrix module). */
+function leadScopeForRole(role: User['role']): Scope | null {
+  switch (role) {
+    case 'sales_executive':
+    case 'telecaller':
+    case 'senior_counsellor':
+      return 'own';
+    case 'sales_manager':
+      return 'team';
+    case 'reception':
+      return 'branch';
+    case 'sales_head':
+    case 'administrator':
+      return 'all';
+    default:
+      return null;
+  }
+}
+
+function filterSearchResultsForRole(
+  results: { leads: any[]; cases: any[] },
+  user: User,
+): { leads: any[]; cases: any[] } {
+  const access = navAccessForRole(user.role);
+  const leadScope = leadScopeForRole(user.role);
+  const leads = access.sales && leadScope
+    ? (results.leads || []).filter((l) => recordMatchesScope(l, leadScope, user))
+    : [];
+  const caseScope = scopeOf(user.role, 'cases') ?? 'all'; // administrator: legacy nav reach
+  const cases = access.ops && (can(user.role, 'cases', 'view') || user.role === 'administrator')
+    ? (results.cases || []).filter((c) => recordMatchesScope(c, caseScope, user))
+    : [];
+  return { leads, cases };
+}
+
+function filterAlertsForRole(alerts: any[], user: User): any[] {
+  const access = navAccessForRole(user.role);
+  return (alerts || []).filter((a) => {
+    if (a.audience_role && a.audience_role !== user.role) return false;
+    if (a.leadId || a.lead_id) return access.sales;
+    if (a.caseId || a.case_id) return access.ops;
+    return true;
+  });
 }
 
 export function App() {
@@ -109,7 +189,7 @@ export function App() {
   useEffect(() => {
     if (!user) return;
     apiFetch<{ alerts: any[] }>('/api/alerts')
-      .then((r) => setAlerts(r.alerts || []))
+      .then((r) => setAlerts(filterAlertsForRole(r.alerts || [], user)))
       .catch(() => {});
   }, [user, refreshKey]);
 
@@ -133,8 +213,17 @@ export function App() {
       setSearchResults({ leads: [], cases: [] });
       return;
     }
+    const access = navAccessForRole(user.role);
+    if (!access.sales && !access.ops) {
+      // No lead/case module for this role (e.g. hr, marketing, finance):
+      // do not even query the unscoped search endpoint.
+      setSearchResults({ leads: [], cases: [] });
+      return;
+    }
     const t = setTimeout(() => {
-      apiFetch(`/api/search?q=${encodeURIComponent(searchQuery)}`).then(setSearchResults).catch(() => {});
+      apiFetch(`/api/search?q=${encodeURIComponent(searchQuery)}`)
+        .then((r) => setSearchResults(filterSearchResultsForRole(r, user)))
+        .catch(() => {});
     }, 180);
     return () => clearTimeout(t);
   }, [searchQuery, user]);
@@ -160,14 +249,19 @@ export function App() {
 
   const isExec = user.role === 'sales_executive';
   const isOps = ['operations_manager', 'documentation_officer', 'case_officer'].includes(user.role);
-  const canViewSales = ['sales_executive', 'sales_manager', 'sales_head', 'administrator', 'reception', 'telecaller', 'senior_counsellor'].includes(user.role);
-  const canViewMarketing = ['marketing', 'sales_manager', 'sales_head', 'administrator'].includes(user.role);
-  const canViewOps = ['operations_manager', 'documentation_officer', 'case_officer', 'sales_head', 'administrator', 'senior_counsellor'].includes(user.role);
-  const canViewFinance = ['finance', 'sales_head', 'administrator', 'operations_manager'].includes(user.role);
-  const canViewCompliance = ['compliance_officer', 'operations_manager', 'sales_head', 'administrator'].includes(user.role);
-  const canViewReports = ['sales_manager', 'sales_head', 'administrator'].includes(user.role);
-  const canViewAudit = ['sales_manager', 'sales_head', 'administrator', 'operations_manager', 'compliance_officer'].includes(user.role);
-  const canViewSettings = ['sales_head', 'administrator'].includes(user.role);
+  // Nav-group visibility: single source (logic/permissions via
+  // navAccessForRole), shared with QuickAccessDock. Labels/order/layout
+  // unchanged; compliance_officer gains the Migration Operations group
+  // (Clients & Cases view) per the permission matrix.
+  const navAccess = navAccessForRole(user.role);
+  const canViewSales = navAccess.sales;
+  const canViewMarketing = navAccess.marketing;
+  const canViewOps = navAccess.ops;
+  const canViewFinance = navAccess.finance;
+  const canViewCompliance = navAccess.compliance;
+  const canViewReports = navAccess.reports;
+  const canViewAudit = navAccess.audit;
+  const canViewSettings = navAccess.settings;
 
   const toggleGroup = (g: string) => setOpenGroups((prev) => ({ ...prev, [g]: !prev[g] }));
 
@@ -461,7 +555,7 @@ export function App() {
                         <button
                           key={a.id}
                           onClick={() => {
-                            if (a.leadId) setSelectedLeadId(a.leadId);
+                            if (a.leadId && canViewSales) setSelectedLeadId(a.leadId);
                             setAlertsOpen(false);
                           }}
                           className="w-full text-left rounded-xl border border-slate-100 hover:bg-slate-50 p-2.5 text-xs"
@@ -565,7 +659,7 @@ export function App() {
               onSelectLead={(id) => setSelectedLeadId(id)}
             />
           )}
-          {(activeTab === 'leads' || activeTab === 'pipeline') && (
+          {(activeTab === 'leads' || activeTab === 'pipeline') && canViewSales && (
             <LeadsPipelineView
               user={user}
               initialMode={activeTab === 'leads' ? 'list' : 'kanban'}
@@ -573,18 +667,18 @@ export function App() {
               refreshKey={refreshKey}
             />
           )}
-          {activeTab === 'calculator' && <PointsCalculatorView />}
-          {activeTab === 'appointments' && <AppointmentsView />}
-          {activeTab === 'marketing-hub' && <MarketingHubView initialSub="hub" />}
-          {activeTab === 'campaigns' && <MarketingHubView initialSub="campaigns" />}
-          {activeTab === 'broadcasts' && <MarketingHubView initialSub="broadcasts" />}
-          {activeTab === 'collaterals' && <MarketingHubView initialSub="collaterals" />}
-          {activeTab === 'utms' && <MarketingHubView initialSub="utms" />}
-          {(activeTab === 'cases' || activeTab === 'documents' || activeTab === 'agreements') && (
-            <OperationsView initialTab={activeTab} />
+          {activeTab === 'calculator' && canViewSales && <PointsCalculatorView />}
+          {activeTab === 'appointments' && canViewSales && <AppointmentsView />}
+          {activeTab === 'marketing-hub' && canViewMarketing && <MarketingHubView initialSub="hub" />}
+          {activeTab === 'campaigns' && canViewMarketing && <MarketingHubView initialSub="campaigns" />}
+          {activeTab === 'broadcasts' && canViewMarketing && <MarketingHubView initialSub="broadcasts" />}
+          {activeTab === 'collaterals' && canViewMarketing && <MarketingHubView initialSub="collaterals" />}
+          {activeTab === 'utms' && canViewMarketing && <MarketingHubView initialSub="utms" />}
+          {(activeTab === 'cases' || activeTab === 'documents' || activeTab === 'agreements') && canViewOps && (
+            <OperationsView initialTab={activeTab} user={user} />
           )}
-          {activeTab === 'custody' && <PassportCustodyView />}
-          {activeTab === 'escalations' && <EscalationDeskView />}
+          {activeTab === 'custody' && canViewOps && <PassportCustodyView />}
+          {activeTab === 'escalations' && canViewOps && <EscalationDeskView />}
           {activeTab === 'finance' && canViewFinance && <FinanceView />}
           {activeTab === 'compliance' && canViewCompliance && <ComplianceView />}
           {activeTab === 'reports' && canViewReports && <ReportsScoringView />}

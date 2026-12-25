@@ -5,6 +5,66 @@ import {
   Megaphone, Send, Link2, BookOpen, CalendarCheck, Settings, Search, Lock
 } from 'lucide-react';
 import { User } from '../api';
+import { can, type Role } from '../logic/permissions';
+
+/**
+ * Single source of truth for nav-group visibility, shared by App.tsx
+ * (sidebar + render guards) and this dock. Ops/finance/compliance/
+ * reports/audit/settings derive from the permission matrix in
+ * logic/permissions (can/scopeOf); sales/marketing groups are not ops
+ * modules, so their role sets live here once instead of being duplicated
+ * in both files. Group labels, order and layout are unchanged.
+ *
+ * Visibility vs. the previous hardcoded lists is identical except:
+ * compliance_officer now sees the Migration Operations group (Clients &
+ * Cases view, per matrix cases:view/all). Administrator/sales_head keep
+ * their existing nav reach (legacy exceptions below) even though the
+ * matrix scopes administrator to system and sales_head away from
+ * settings — narrowing those is a separate, deliberate change.
+ */
+export interface NavAccess {
+  sales: boolean;
+  marketing: boolean;
+  ops: boolean;
+  finance: boolean;
+  compliance: boolean;
+  reports: boolean;
+  audit: boolean;
+  settings: boolean;
+}
+
+const SALES_NAV_ROLES: readonly string[] = [
+  'sales_executive', 'sales_manager', 'sales_head', 'administrator',
+  'reception', 'telecaller', 'senior_counsellor',
+];
+const MARKETING_NAV_ROLES: readonly string[] = [
+  'marketing', 'sales_manager', 'sales_head', 'administrator',
+];
+
+export function navAccessForRole(role: Role | (string & {})): NavAccess {
+  const isAdmin = role === 'administrator';
+  return {
+    sales: SALES_NAV_ROLES.includes(role),
+    marketing: MARKETING_NAV_ROLES.includes(role),
+    // documents:view = ops trio + senior_counsellor + sales_head +
+    // compliance_officer (new). Administrator: legacy exception.
+    ops: can(role, 'documents', 'view') || isAdmin,
+    // finance:view also grants compliance_officer (read-all audit);
+    // the Finance group itself stays with finance/ops/head/admin.
+    finance: (can(role, 'finance', 'view') && role !== 'compliance_officer') || isAdmin,
+    // escalations:view = ops manager + compliance + sales_head
+    // (+ case_officer, who raises escalations but has no Compliance nav).
+    compliance: (can(role, 'escalations', 'view') && role !== 'case_officer') || isAdmin,
+    // reports:view also grants operations_manager in the matrix;
+    // excluded here to keep current nav reach until that is switched on.
+    reports: can(role, 'reports', 'view') && role !== 'operations_manager',
+    audit:
+      role === 'sales_manager' || isAdmin ||
+      (can(role, 'escalations', 'view') && role !== 'case_officer'),
+    // system:view = administrator; sales_head: legacy exception.
+    settings: can(role, 'system', 'view') || role === 'sales_head',
+  };
+}
 
 export interface DockAction {
   id: string;
@@ -28,13 +88,14 @@ export const QuickAccessDock: React.FC<QuickAccessDockProps> = ({
   onNavigate,
   onOpenSearch,
 }) => {
-  const canSales = ['sales_executive', 'sales_manager', 'sales_head', 'administrator', 'reception', 'telecaller', 'senior_counsellor'].includes(user.role);
-  const canOps = ['operations_manager', 'documentation_officer', 'case_officer', 'sales_head', 'administrator', 'senior_counsellor'].includes(user.role);
-  const canMkt = ['marketing', 'sales_manager', 'sales_head', 'administrator'].includes(user.role);
-  const canFin = ['finance', 'sales_head', 'administrator', 'operations_manager'].includes(user.role);
-  const canComp = ['compliance_officer', 'operations_manager', 'sales_head', 'administrator'].includes(user.role);
-  const canRep = ['sales_manager', 'sales_head', 'administrator'].includes(user.role);
-  const canAudit = ['sales_manager', 'sales_head', 'administrator', 'operations_manager', 'compliance_officer'].includes(user.role);
+  const navAccess = navAccessForRole(user.role);
+  const canSales = navAccess.sales;
+  const canOps = navAccess.ops;
+  const canMkt = navAccess.marketing;
+  const canFin = navAccess.finance;
+  const canComp = navAccess.compliance;
+  const canRep = navAccess.reports;
+  const canAudit = navAccess.audit;
 
   let contextLabel = 'Quick Access';
   let actions: DockAction[] = [];
@@ -98,7 +159,7 @@ export const QuickAccessDock: React.FC<QuickAccessDockProps> = ({
     if (canRep) actions.push({ id: 'reports', label: 'Reports', icon: <BarChart3 className="w-3.5 h-3.5" />, tab: 'reports' });
     if (canAudit) actions.push({ id: 'audit', label: 'Audit Logs', icon: <History className="w-3.5 h-3.5" />, tab: 'audit' });
     actions.push({ id: 'hrms', label: 'HRMS', icon: <CalendarCheck className="w-3.5 h-3.5" />, tab: 'hrms' });
-    if (['sales_head', 'administrator'].includes(user.role)) {
+    if (navAccess.settings) {
       actions.push({ id: 'settings', label: 'Settings', icon: <Settings className="w-3.5 h-3.5" />, tab: 'settings' });
     }
   }
